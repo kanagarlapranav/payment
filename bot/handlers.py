@@ -25,8 +25,10 @@ from bot.keyboards import (
     get_filter_keyboard, get_sort_keyboard, get_home_menu_keyboard, get_back_to_menu_keyboard,
     get_confirmation_card_keyboard, get_edit_pending_fields_keyboard, get_category_picker_keyboard,
     get_quick_undo_keyboard,
-    get_backup_status_keyboard, get_json_import_confirm_keyboard, get_delete_confirmed_keyboard
+    get_backup_status_keyboard, get_json_import_confirm_keyboard, get_delete_confirmed_keyboard,
+    get_proof_replace_keyboard, get_unmatched_proof_keyboard, get_proof_tx_picker_keyboard,
 )
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from ocr.extractor import perform_ocr_async
 from ocr.gemini_vision import is_gemini_available, extract_transaction_with_gemini
 from services.gdrive_service import is_gdrive_available, upload_backup_to_drive
@@ -38,8 +40,12 @@ from database.queries import (
     search_transactions, get_monthly_summary, get_recent_transactions, get_balance_setting,
     get_payee_category, remember_payee_category, find_potential_duplicate,
     save_pending_receipt, get_pending_receipt, delete_pending_receipt,
-    get_default_workspace_id
+    get_default_workspace_id,
+    has_transaction_proof, record_payment_message, resolve_transaction_from_reply,
+    save_pending_proof_upload, get_pending_proof_upload, delete_pending_proof_upload,
+    get_user_recent_transactions, get_transaction_author_id,
 )
+import database.queries as _db_queries
 from utils.currency import format_currency, normalize_amount_string
 from utils.dates import parse_date, get_current_time_in_tz, format_display_date
 from utils.validation import parse_decimal_amount, validate_name
@@ -437,8 +443,141 @@ async def safe_edit_callback_message(query, text: str, reply_markup=None, parse_
 ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp'}
 MAX_IMAGE_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 
+async def _attach_image_to_existing_transaction(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status_msg,
+    message,
+    tx: dict,
+    ws_id: str,
+    caller_uid: int | None,
+    caller_role: str,
+    image_path,
+    file_id: str,
+    ext: str,
+):
+    """Attaches a screenshot to an existing transaction, or asks confirmation before replacing existing proof."""
+    from services.proof_service import stage_pending_proof, finalize_proof_for_transaction
+
+    tx_id = int(tx["id"])
+    if not _db_queries.can_user_modify_transaction(tx_id, user_id=caller_uid, user_role=caller_role, workspace_id=ws_id):
+        await deliver_response(
+            status_msg, message,
+            "⛔ <b>Permission Denied:</b> You can only attach proof screenshots to payments that you recorded.",
+            parse_mode='HTML'
+        )
+        return
+
+    if has_transaction_proof(tx):
+        token = uuid.uuid4().hex[:16]
+        staged_path = stage_pending_proof(image_path, token, ext)
+        path_to_store = str(staged_path) if staged_path else ""
+        save_pending_proof_upload(
+            token=token,
+            workspace_id=ws_id,
+            user_id=int(caller_uid or 0),
+            chat_id=message.chat_id,
+            file_path=path_to_store,
+            file_id=file_id or "",
+            target_tx_id=tx_id,
+            action_kind="replace",
+        )
+        person = html.escape(str(tx.get("person_name") or "Unknown"))
+        amt_s = html.escape(format_currency(tx.get("amount", 0)))
+        await deliver_response(
+            status_msg, message,
+            f"⚠️ <b>Payment #{tx_id} Already Has a Proof</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"💸 <b>{amt_s}</b> — {person}\n\n"
+            "Each payment can have one proof screenshot. Do you want to replace the old proof with this new image?",
+            reply_markup=get_proof_replace_keyboard(token),
+            parse_mode='HTML'
+        )
+        return
+
+    res = await asyncio.to_thread(
+        finalize_proof_for_transaction,
+        tx_id=tx_id,
+        workspace_id=ws_id,
+        src_path=image_path,
+        file_id=file_id or "",
+        ext=ext,
+    )
+    if not res.get("success"):
+        await deliver_response(
+            status_msg, message,
+            f"⚠️ Could not attach proof to Payment #{tx_id}: {html.escape(str(res.get('error') or 'Unknown error'))}",
+            parse_mode='HTML'
+        )
+        return
+
+    person = html.escape(str(tx.get("person_name") or "Unknown"))
+    amt_s = html.escape(format_currency(tx.get("amount", 0)))
+    cloud_note = "☁️ <i>Backed up to Azure Blob Storage.</i>" if res.get("azure_uploaded") else "💾 <i>Saved locally (Azure backup disabled or offline).</i>"
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{tx_id}"),
+            InlineKeyboardButton("📄 View Details", callback_data=f"tx_view:{tx_id}")
+        ]
+    ])
+    await deliver_response(
+        status_msg, message,
+        f"✅ <b>Proof Attached to Payment #{tx_id}!</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"💸 <b>{amt_s}</b> — {person}\n"
+        f"{cloud_note}",
+        reply_markup=kb,
+        parse_mode='HTML'
+    )
+    try:
+        from services.task_manager import schedule_debounced_backup
+        if context and getattr(context, 'bot', None):
+            schedule_debounced_backup(context.bot)
+    except Exception:
+        pass
+
+
+async def _stage_unmatched_proof(
+    status_msg,
+    message,
+    ws_id: str | None,
+    caller_uid: int | None,
+    image_path,
+    file_id: str,
+    ext: str,
+    headline_html: str,
+):
+    """Saves an unmatched/unparsed screenshot in PROOF_DIR/_pending and offers attach options."""
+    from services.proof_service import stage_pending_proof
+
+    if ws_id and isinstance(ws_id, str) and image_path and os.path.exists(image_path):
+        token = uuid.uuid4().hex[:16]
+        staged = stage_pending_proof(image_path, token, ext)
+        if staged:
+            save_pending_proof_upload(
+                token=token,
+                workspace_id=ws_id,
+                user_id=int(caller_uid or 0),
+                chat_id=message.chat_id,
+                file_path=str(staged),
+                file_id=file_id or "",
+                target_tx_id=None,
+                action_kind="unmatched",
+            )
+            await deliver_response(
+                status_msg, message,
+                f"{headline_html}\n\n"
+                "📎 <b>Screenshot saved safely!</b> You can attach it to an existing payment below, or type <code>/attach</code>.",
+                reply_markup=get_unmatched_proof_keyboard(token),
+                parse_mode='HTML'
+            )
+            return
+
+    await deliver_response(status_msg, message, headline_html, parse_mode='HTML')
+
+
 async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handles incoming images with Gemini Vision AI first, RapidOCR + Heuristic Parser fallback."""
+    """Handles incoming images: Way 2 (attach to existing payment) or Way 1 (Gemini/OCR -> save with proof)."""
     if not (await require_admin(update, silent=True) or await require_member(update)): return
     
     message = update.message
@@ -497,7 +636,75 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if attempt == 1:
                     raise dl_err
                 await asyncio.sleep(1)
-        
+
+        # Resolve workspace and caller early for Way 2 checks
+        ws_ctx = get_workspace_context(update)
+        raw_ws_id = getattr(ws_ctx, "workspace_id", None) if ws_ctx else None
+        ws_id = raw_ws_id if isinstance(raw_ws_id, str) and raw_ws_id.strip() else None
+        caller_uid = get_effective_user_id(update)
+        caller_role = (getattr(ws_ctx, "role", None) or "member") if ws_ctx else "member"
+        if not isinstance(caller_role, str):
+            caller_role = "member"
+
+        # Way 2A: User selected a payment via /attach or "Attach Proof" button
+        user_data = getattr(context, "user_data", None)
+        if isinstance(user_data, dict) and user_data.get("action") == "waiting_attach_proof" and user_data.get("attach_tx_id"):
+            target_tx_id = int(user_data.pop("attach_tx_id"))
+            attach_ws_id = user_data.pop("attach_ws_id", None)
+            user_data.pop("action", None)
+
+            if not ws_id or (attach_ws_id and str(attach_ws_id) != str(ws_id)):
+                await _stage_unmatched_proof(
+                    status_msg, message, ws_id, caller_uid, image_path, file_id, ext,
+                    "⚠️ <b>Workspace Changed:</b> Could not attach proof because you switched workspaces."
+                )
+                return
+
+            target_tx = get_transaction_by_id(target_tx_id, workspace_id=ws_id)
+            if not target_tx:
+                await _stage_unmatched_proof(
+                    status_msg, message, ws_id, caller_uid, image_path, file_id, ext,
+                    f"⚠️ <b>Could not match Payment #{target_tx_id}:</b> It may have been deleted or belongs to another workspace."
+                )
+                return
+
+            await _attach_image_to_existing_transaction(
+                update, context, status_msg, message, target_tx, ws_id,
+                caller_uid, caller_role, image_path, file_id, ext
+            )
+            return
+
+        # Way 2B: User replied to a payment message in Telegram with a screenshot
+        reply_msg = getattr(message, "reply_to_message", None)
+        if ws_id and reply_msg is not None and isinstance(getattr(reply_msg, "message_id", None), int):
+            reply_txt = (
+                (getattr(reply_msg, "text", None) if isinstance(getattr(reply_msg, "text", None), str) else "")
+                or (getattr(reply_msg, "caption", None) if isinstance(getattr(reply_msg, "caption", None), str) else "")
+            )
+            matched_tx = await asyncio.to_thread(
+                resolve_transaction_from_reply,
+                chat_id,
+                reply_msg.message_id,
+                ws_id,
+                reply_txt,
+            )
+            if matched_tx:
+                await _attach_image_to_existing_transaction(
+                    update, context, status_msg, message, matched_tx, ws_id,
+                    caller_uid, caller_role, image_path, file_id, ext
+                )
+                return
+
+            # If user replied to a bot message that did not resolve to an active payment, preserve the image and warn clearly
+            reply_from_user = getattr(reply_msg, "from_user", None)
+            is_bot_reply = bool(reply_from_user and getattr(reply_from_user, "is_bot", False) is True)
+            if is_bot_reply:
+                await _stage_unmatched_proof(
+                    status_msg, message, ws_id, caller_uid, image_path, file_id, ext,
+                    "⚠️ <b>Proof Could Not Be Attached:</b> That message does not match an active payment in this workspace."
+                )
+                return
+
         # Send typing action
         try:
             await context.bot.send_chat_action(chat_id=chat_id, action="typing")
@@ -542,13 +749,12 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "⚠️ <b>Gemini Vision daily quota exceeded for today (429 Rate Limit).</b>\n"
                         "Local RapidOCR fallback also could not read text from this image.\n\n"
                     )
-                await deliver_response(
-                    status_msg, message,
+                await _stage_unmatched_proof(
+                    status_msg, message, ws_id, caller_uid, image_path, file_id, ext,
                     f"{quota_warning}❌ Could not read text from this image.\n\n"
                     "💡 <b>Tip:</b> You can log it manually instead:\n"
                     "<code>Paid 2000 to Kanagarla Sai Akhil Amazon Pay</code>\n"
-                    "or just <code>2000 sent Kanagarla</code>",
-                    parse_mode='HTML'
+                    "or just <code>2000 sent Kanagarla</code>"
                 )
                 return
 
@@ -565,22 +771,19 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "⚠️ <b>Gemini Vision daily quota exceeded for today (429 Rate Limit).</b>\n"
                     "Local RapidOCR fallback could not detect a valid amount from the receipt.\n\n"
                 )
-            await deliver_response(
-                status_msg, message,
-                f"{quota_warning}⚠️ Could not detect a valid amount from the receipt.\n\n💡 <b>Tip:</b> You can log it instantly by typing:\n<code>120 dosa</code> or <code>Paid 500 to Ramesh</code>",
-                parse_mode='HTML'
+            await _stage_unmatched_proof(
+                status_msg, message, ws_id, caller_uid, image_path, file_id, ext,
+                f"{quota_warning}⚠️ Could not detect a valid amount from the receipt.\n\n💡 <b>Tip:</b> You can log it instantly by typing:\n<code>120 dosa</code> or <code>Paid 500 to Ramesh</code>"
             )
             return
             
         if not transaction.transaction_type or transaction.transaction_type == "UNKNOWN":
-            await deliver_response(
-                status_msg, message,
+            await _stage_unmatched_proof(
+                status_msg, message, ws_id, caller_uid, image_path, file_id, ext,
                 f"⚠️ Transaction type (SENT/RECEIVED) could not be determined reliably.\nAmount found: {format_currency(transaction.amount)}"
             )
             return
 
-        ws_ctx = get_workspace_context(update)
-        ws_id = ws_ctx.workspace_id if ws_ctx else None
         if not ws_id:
             await deliver_response(status_msg, message, "I couldn't tell which ledger this belongs to — try again")
             return
@@ -610,8 +813,12 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         dup_warning = f"⚠️ Similar to #{dup['id']} ({dup.get('match_reason', 'duplicate')}) — duplicate?" if dup else None
 
-        # 3. Store in pending for interactive confirmation
+        # 3. Preserve screenshot proof in PROOF_DIR/_pending and store in pending for interactive confirmation
         pending_id = uuid.uuid4().hex
+        from services.proof_service import stage_pending_proof
+        staged_proof = stage_pending_proof(image_path, pending_id, ext)
+        transaction.proof_image_path = str(staged_proof) if staged_proof else ""
+        transaction.proof_file_id = file_id or ""
         set_pending_transaction(pending_id, transaction, workspace_id=ws_id)
 
         # 4. Render the polished Confirmation Card requested by user
@@ -626,11 +833,11 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"Error handling image: {e}", exc_info=True)
         await deliver_response(status_msg, message, "❌ Error processing image. Please try again or type the expense manually.")
     finally:
-        # Guarantee deletion of temporary file in finally block
+        # Clean up transient IMAGE_DIR file; preserved proof lives safely in PROOF_DIR
         if image_path and os.path.exists(image_path):
             try:
                 os.remove(image_path)
-                logger.info(f"Cleaned up temporary image in finally: {image_path}")
+                logger.info(f"Cleaned up temporary OCR image in finally: {image_path}")
             except OSError as cleanup_err:
                 logger.warning(f"Could not delete temp image {image_path}: {cleanup_err}")
 
@@ -668,6 +875,15 @@ CALLBACK_PARAM_SPECS = {
     "set_gemini_quota_val": [int],
     "close_month": [int, int],
     "tx_view": [int],
+    "tx_proof": [int],
+    "attach_tx": [int],
+    "attach_p": [str, int],
+    "proof_replace": [str],
+    "proof_keep": [str],
+    "proof_pick_list": [str],
+    "proof_attach_sel": [str, int],
+    "proof_scan_new": [str],
+    "proof_discard": [str],
     "dup_tx": [int],
     "edit_tx": [int],
     "delete_tx": [int],
@@ -1062,6 +1278,404 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         caller_role = ws_ctx.role if ws_ctx else 'viewer'
         text, markup = render_transaction_detail(tx_id, workspace_id=ws_id, role=caller_role)
         await query.edit_message_text(text, reply_markup=markup, parse_mode='HTML')
+        if query.message and getattr(query.message, 'chat_id', None) is not None and getattr(query.message, 'message_id', None) is not None:
+            record_payment_message(ws_id, query.message.chat_id, query.message.message_id, tx_id)
+        return
+
+    elif action == "tx_proof":
+        from bot.feature_registry import feature_allowed
+        from services.proof_service import send_transaction_proof
+
+        if not feature_allowed(ws_id, caller_uid, "details"):
+            await query.answer("⛔ Transaction details are restricted for your role in this workspace.", show_alert=True)
+            return
+        tx_id = int(parts[1])
+        tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
+        if not tx:
+            await query.answer("❌ Payment not found in this workspace.", show_alert=True)
+            return
+        view_user_id = get_effective_view_user_id(ws_ctx, caller_uid)
+        if view_user_id is not None:
+            author_id = get_transaction_author_id(tx_id)
+            if author_id != view_user_id and tx.get('telegram_user_id') != view_user_id:
+                await query.answer("⛔ You can only view proofs for your own transactions.", show_alert=True)
+                return
+        if not has_transaction_proof(tx):
+            await query.answer("ℹ️ No proof screenshot attached to this payment.", show_alert=True)
+            return
+        try:
+            await query.answer("📸 Sending proof screenshot...")
+        except Exception:
+            pass
+        chat_target = query.message.chat_id if query.message else (update.effective_chat.id if update.effective_chat else None)
+        sent = await send_transaction_proof(context.bot, chat_target, tx)
+        if not sent and query.message:
+            await query.message.reply_text(f"⚠️ Could not retrieve proof screenshot for Payment #{tx_id}.")
+        return
+
+    elif action == "attach_tx":
+        from bot.feature_registry import feature_allowed
+
+        if not feature_allowed(ws_id, caller_uid, "edit_own"):
+            await query.answer("⛔ Attaching proofs is restricted for your role in this workspace.", show_alert=True)
+            return
+        tx_id = int(parts[1])
+        caller_role = ws_ctx.role if ws_ctx else 'member'
+        if not _db_queries.can_user_modify_transaction(tx_id, user_id=caller_uid, user_role=caller_role, workspace_id=ws_id):
+            await query.answer("⛔ You can only attach proofs to payments that you recorded.", show_alert=True)
+            return
+        tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
+        if not tx:
+            await query.answer("❌ Payment not found.", show_alert=True)
+            return
+        context.user_data['action'] = 'waiting_attach_proof'
+        context.user_data['attach_tx_id'] = tx_id
+        context.user_data['attach_ws_id'] = ws_id
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        replace_note = "\n⚠️ <i>This payment already has a proof — you'll be asked before replacing it.</i>" if has_transaction_proof(tx) else ""
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="attach_tx_cancel")]])
+        await safe_edit_callback_message(
+            query,
+            f"📎 <b>Attach Screenshot Proof — Payment #{tx_id}</b>\n"
+            f"💸 <b>{html.escape(format_currency(tx['amount']))}</b> — {html.escape(str(tx.get('person_name') or 'Unknown'))}\n\n"
+            f"Send the payment screenshot image in this chat now.{replace_note}",
+            reply_markup=cancel_kb,
+            parse_mode='HTML'
+        )
+        return
+
+    elif action == "attach_tx_cancel":
+        context.user_data.pop('action', None)
+        context.user_data.pop('attach_tx_id', None)
+        context.user_data.pop('attach_ws_id', None)
+        try:
+            await query.answer("Cancelled.")
+        except Exception:
+            pass
+        await safe_edit_callback_message(
+            query,
+            "❌ <b>Proof attachment cancelled.</b>",
+            reply_markup=get_back_to_menu_keyboard(),
+            parse_mode='HTML'
+        )
+        return
+
+    elif action == "attach_p":
+        from services.proof_service import finalize_proof_for_transaction, stage_pending_proof, cleanup_staged_file
+
+        pending_id = parts[1]
+        target_tx_id = int(parts[2])
+        transaction = pop_pending_transaction(pending_id, workspace_id=ws_id)
+        if not transaction:
+            await query.answer("❌ Receipt session expired.", show_alert=True)
+            return
+        caller_role = ws_ctx.role if ws_ctx else 'member'
+        if not _db_queries.can_user_modify_transaction(target_tx_id, user_id=caller_uid, user_role=caller_role, workspace_id=ws_id):
+            cleanup_staged_file(getattr(transaction, 'proof_image_path', None))
+            await query.answer("⛔ You can only attach proofs to payments that you recorded.", show_alert=True)
+            return
+        existing = get_transaction_by_id(target_tx_id, workspace_id=ws_id)
+        if not existing:
+            cleanup_staged_file(getattr(transaction, 'proof_image_path', None))
+            await safe_edit_callback_message(query, "❌ Target payment not found.", reply_markup=get_back_to_menu_keyboard())
+            return
+
+        src_path = getattr(transaction, 'proof_image_path', '') or ''
+        fid = getattr(transaction, 'proof_file_id', '') or ''
+        ext = os.path.splitext(src_path)[1] if src_path else ".jpg"
+
+        if has_transaction_proof(existing):
+            token = uuid.uuid4().hex[:16]
+            staged = stage_pending_proof(src_path, token, ext) if src_path else None
+            cleanup_staged_file(src_path)
+            save_pending_proof_upload(
+                token=token,
+                workspace_id=ws_id,
+                user_id=int(caller_uid or 0),
+                chat_id=query.message.chat_id if query.message else 0,
+                file_path=str(staged) if staged else "",
+                file_id=fid,
+                target_tx_id=target_tx_id,
+                action_kind="replace",
+            )
+            await safe_edit_callback_message(
+                query,
+                f"⚠️ <b>Payment #{target_tx_id} Already Has a Proof</b>\n\n"
+                "Do you want to replace the old proof with this screenshot?",
+                reply_markup=get_proof_replace_keyboard(token),
+                parse_mode='HTML'
+            )
+            return
+
+        res = await asyncio.to_thread(
+            finalize_proof_for_transaction,
+            tx_id=target_tx_id,
+            workspace_id=ws_id,
+            src_path=src_path or None,
+            file_id=fid,
+            ext=ext,
+        )
+        if res.get("success"):
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{target_tx_id}"),
+                InlineKeyboardButton("📄 View Details", callback_data=f"tx_view:{target_tx_id}")
+            ]])
+            await safe_edit_callback_message(
+                query,
+                f"✅ <b>Proof Attached to Existing Payment #{target_tx_id}!</b>\n"
+                "No duplicate payment was created.",
+                reply_markup=kb,
+                parse_mode='HTML'
+            )
+        else:
+            await safe_edit_callback_message(query, "⚠️ Could not attach proof screenshot.", reply_markup=get_back_to_menu_keyboard())
+        return
+
+    elif action == "proof_replace":
+        from services.proof_service import finalize_proof_for_transaction, cleanup_staged_file
+
+        token = parts[1]
+        staged_row = get_pending_proof_upload(token, workspace_id=ws_id)
+        if not staged_row:
+            await query.answer("❌ Proof request expired.", show_alert=True)
+            return
+        if staged_row.get("user_id") and caller_uid and int(staged_row["user_id"]) != int(caller_uid):
+            from bot.auth import is_admin_or_owner
+            if not is_admin_or_owner(update, workspace_id=ws_id):
+                await query.answer("⛔ Only the uploader or an admin can confirm replacement.", show_alert=True)
+                return
+
+        target_tx_id = staged_row.get("target_tx_id")
+        caller_role = ws_ctx.role if ws_ctx else 'member'
+        if not target_tx_id or not _db_queries.can_user_modify_transaction(target_tx_id, user_id=caller_uid, user_role=caller_role, workspace_id=ws_id):
+            cleanup_staged_file(staged_row.get("file_path"))
+            delete_pending_proof_upload(token, workspace_id=ws_id)
+            await query.answer("⛔ Permission denied for this payment.", show_alert=True)
+            return
+
+        src_path = staged_row.get("file_path") or ""
+        ext = os.path.splitext(src_path)[1] if src_path else ".jpg"
+        res = await asyncio.to_thread(
+            finalize_proof_for_transaction,
+            tx_id=int(target_tx_id),
+            workspace_id=ws_id,
+            src_path=src_path or None,
+            file_id=staged_row.get("file_id") or "",
+            ext=ext,
+        )
+        delete_pending_proof_upload(token, workspace_id=ws_id)
+        if res.get("success"):
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{target_tx_id}"),
+                InlineKeyboardButton("📄 View Details", callback_data=f"tx_view:{target_tx_id}")
+            ]])
+            await safe_edit_callback_message(
+                query,
+                f"✅ <b>Proof Replaced for Payment #{target_tx_id}!</b>",
+                reply_markup=kb,
+                parse_mode='HTML'
+            )
+            try:
+                from services.task_manager import schedule_debounced_backup
+                schedule_debounced_backup(context.bot)
+            except Exception:
+                pass
+        else:
+            await safe_edit_callback_message(query, "⚠️ Could not replace proof screenshot.", reply_markup=get_back_to_menu_keyboard())
+        return
+
+    elif action == "proof_keep":
+        from services.proof_service import cleanup_staged_file
+
+        token = parts[1]
+        staged_row = get_pending_proof_upload(token, workspace_id=ws_id)
+        if staged_row:
+            if staged_row.get("user_id") and caller_uid and int(staged_row["user_id"]) != int(caller_uid):
+                from bot.auth import is_admin_or_owner
+                if not is_admin_or_owner(update, workspace_id=ws_id):
+                    await query.answer("⛔ Only the uploader or an admin can modify this.", show_alert=True)
+                    return
+            cleanup_staged_file(staged_row.get("file_path"))
+            delete_pending_proof_upload(token, workspace_id=ws_id)
+        try:
+            await query.answer("Kept existing proof.")
+        except Exception:
+            pass
+        await safe_edit_callback_message(
+            query,
+            "ℹ️ <b>Kept existing proof screenshot.</b> No changes were made.",
+            reply_markup=get_back_to_menu_keyboard(),
+            parse_mode='HTML'
+        )
+        return
+
+    elif action == "proof_pick_list":
+        token = parts[1]
+        staged_row = get_pending_proof_upload(token, workspace_id=ws_id)
+        if not staged_row:
+            await query.answer("❌ Saved screenshot expired.", show_alert=True)
+            return
+        caller_role = ws_ctx.role if ws_ctx else 'member'
+        if caller_role in ('owner', 'admin'):
+            txs = get_recent_transactions(limit=6, workspace_id=ws_id)
+        else:
+            txs = get_user_recent_transactions(user_id=caller_uid, workspace_id=ws_id, limit=6)
+        if not txs:
+            await safe_edit_callback_message(
+                query,
+                "ℹ️ No existing payments found in this workspace to attach to. Type a payment like <code>120 dosa</code> first, then use <code>/attach</code>.",
+                reply_markup=get_back_to_menu_keyboard(),
+                parse_mode='HTML'
+            )
+            return
+        await safe_edit_callback_message(
+            query,
+            "📎 <b>Select Payment to Attach Screenshot Proof:</b>",
+            reply_markup=get_proof_tx_picker_keyboard(token, txs),
+            parse_mode='HTML'
+        )
+        return
+
+    elif action == "proof_attach_sel":
+        from services.proof_service import finalize_proof_for_transaction
+
+        token = parts[1]
+        target_tx_id = int(parts[2])
+        staged_row = get_pending_proof_upload(token, workspace_id=ws_id)
+        if not staged_row:
+            await query.answer("❌ Saved screenshot expired.", show_alert=True)
+            return
+        caller_role = ws_ctx.role if ws_ctx else 'member'
+        if not _db_queries.can_user_modify_transaction(target_tx_id, user_id=caller_uid, user_role=caller_role, workspace_id=ws_id):
+            await query.answer("⛔ You can only attach proofs to payments that you recorded.", show_alert=True)
+            return
+        tx = get_transaction_by_id(target_tx_id, workspace_id=ws_id)
+        if not tx:
+            await query.answer("❌ Payment not found.", show_alert=True)
+            return
+
+        if has_transaction_proof(tx):
+            save_pending_proof_upload(
+                token=token,
+                workspace_id=ws_id,
+                user_id=int(staged_row.get("user_id") or caller_uid or 0),
+                chat_id=staged_row.get("chat_id") or (query.message.chat_id if query.message else 0),
+                file_path=staged_row.get("file_path") or "",
+                file_id=staged_row.get("file_id") or "",
+                target_tx_id=target_tx_id,
+                action_kind="replace",
+            )
+            await safe_edit_callback_message(
+                query,
+                f"⚠️ <b>Payment #{target_tx_id} Already Has a Proof</b>\n\n"
+                "Do you want to replace the old proof with this screenshot?",
+                reply_markup=get_proof_replace_keyboard(token),
+                parse_mode='HTML'
+            )
+            return
+
+        src_path = staged_row.get("file_path") or ""
+        ext = os.path.splitext(src_path)[1] if src_path else ".jpg"
+        res = await asyncio.to_thread(
+            finalize_proof_for_transaction,
+            tx_id=target_tx_id,
+            workspace_id=ws_id,
+            src_path=src_path or None,
+            file_id=staged_row.get("file_id") or "",
+            ext=ext,
+        )
+        delete_pending_proof_upload(token, workspace_id=ws_id)
+        if res.get("success"):
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{target_tx_id}"),
+                InlineKeyboardButton("📄 View Details", callback_data=f"tx_view:{target_tx_id}")
+            ]])
+            await safe_edit_callback_message(
+                query,
+                f"✅ <b>Proof Attached to Payment #{target_tx_id}!</b>",
+                reply_markup=kb,
+                parse_mode='HTML'
+            )
+            try:
+                from services.task_manager import schedule_debounced_backup
+                schedule_debounced_backup(context.bot)
+            except Exception:
+                pass
+        else:
+            await safe_edit_callback_message(query, "⚠️ Could not attach proof screenshot.", reply_markup=get_back_to_menu_keyboard())
+        return
+
+    elif action == "proof_scan_new":
+        from services.proof_service import stage_pending_proof, cleanup_staged_file
+
+        token = parts[1]
+        staged_row = get_pending_proof_upload(token, workspace_id=ws_id)
+        if not staged_row or not staged_row.get("file_path") or not os.path.exists(staged_row["file_path"]):
+            await query.answer("❌ Saved screenshot not found.", show_alert=True)
+            return
+        src_path = staged_row["file_path"]
+        file_id = staged_row.get("file_id") or ""
+        tx = None
+        if is_gemini_available():
+            try:
+                g_tx, g_conf = await asyncio.to_thread(extract_transaction_with_gemini, src_path, "", None)
+                if g_tx and g_conf >= 40:
+                    tx = g_tx
+            except Exception:
+                pass
+        if not tx or not tx.amount:
+            ocr_text = await perform_ocr_async(src_path)
+            if ocr_text and ocr_text.strip():
+                tx, _ = await asyncio.to_thread(process_transaction, ocr_text, src_path, "", str(query.message.chat_id if query.message else ""))
+
+        if not tx or not tx.amount or tx.amount <= 0 or not tx.transaction_type or tx.transaction_type == "UNKNOWN":
+            await safe_edit_callback_message(
+                query,
+                "⚠️ Still could not read payment details automatically. Your screenshot remains saved — tap <b>Attach to Existing Payment</b> or discard it.",
+                reply_markup=get_unmatched_proof_keyboard(token),
+                parse_mode='HTML'
+            )
+            return
+
+        pending_id = uuid.uuid4().hex
+        ext = os.path.splitext(src_path)[1] or ".jpg"
+        new_staged = stage_pending_proof(src_path, pending_id, ext)
+        cleanup_staged_file(src_path)
+        delete_pending_proof_upload(token, workspace_id=ws_id)
+        tx.workspace_id = ws_id
+        tx.telegram_user_id = caller_uid
+        tx.proof_image_path = str(new_staged) if new_staged else ""
+        tx.proof_file_id = file_id
+        set_pending_transaction(pending_id, tx, workspace_id=ws_id)
+        await safe_edit_callback_message(
+            query,
+            format_receipt_card(tx),
+            reply_markup=get_confirmation_card_keyboard(pending_id),
+            parse_mode='HTML'
+        )
+        return
+
+    elif action == "proof_discard":
+        from services.proof_service import cleanup_staged_file
+
+        token = parts[1]
+        staged_row = get_pending_proof_upload(token, workspace_id=ws_id)
+        if staged_row:
+            cleanup_staged_file(staged_row.get("file_path"))
+            delete_pending_proof_upload(token, workspace_id=ws_id)
+        try:
+            await query.answer("Discarded.")
+        except Exception:
+            pass
+        await safe_edit_callback_message(
+            query,
+            "🗑️ <b>Saved screenshot discarded.</b>",
+            reply_markup=get_back_to_menu_keyboard(),
+            parse_mode='HTML'
+        )
         return
 
     elif action == "dup_tx":
@@ -1099,8 +1713,7 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
 
         caller_id = update.effective_user.id if update.effective_user else 0
         caller_role = ws_ctx.role if ws_ctx else 'viewer'
-        from database.queries import can_user_modify_transaction
-        if not can_user_modify_transaction(tx_id, user_id=caller_id, user_role=caller_role, workspace_id=ws_id):
+        if not _db_queries.can_user_modify_transaction(tx_id, user_id=caller_id, user_role=caller_role, workspace_id=ws_id):
             await query.answer("⛔ You do not have permission to edit this transaction.", show_alert=True)
             return
 
@@ -1147,9 +1760,14 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
     elif action == "backup_now":
         await query.edit_message_text("⏳ <i>Exporting database and uploading cloud backup...</i>", parse_mode='HTML')
         from services.backup_service import export_database_to_json, backup_to_telegram
+        from services.azure_backup_service import is_azure_configured, backup_database_to_azure
         export_database_to_json()
         success = await backup_to_telegram(context.bot, force=True)
-        if success:
+        azure_ok = False
+        if is_azure_configured():
+            az_res = await asyncio.to_thread(backup_database_to_azure)
+            azure_ok = bool(az_res.get("success"))
+        if success or azure_ok:
             text = "✅ <b>Cloud Backup Completed Successfully!</b>\n\n" + render_backup_status_text()
             await query.edit_message_text(text, reply_markup=get_backup_status_keyboard(), parse_mode='HTML')
         else:
@@ -1269,12 +1887,14 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                 f"💼 <b>Current Balance:</b> <b>{bal}</b>"
                 f"{ref_line}"
             )
-            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-            kb = InlineKeyboardMarkup([
+            kb_rows = [
                 [InlineKeyboardButton("➕ Save as New Entry", callback_data=f"force_save_p:{pending_id}")],
                 [InlineKeyboardButton(f"↩️ Undo #{existing['id']}", callback_data=f"undo_tx:{existing['id']}")],
-                [InlineKeyboardButton("⬅️ Back to Menu", callback_data="nav:home")]
-            ])
+            ]
+            if getattr(transaction, 'proof_image_path', '') or getattr(transaction, 'proof_file_id', ''):
+                kb_rows.insert(0, [InlineKeyboardButton(f"📎 Attach Proof to #{existing['id']}", callback_data=f"attach_p:{pending_id}:{existing['id']}")])
+            kb_rows.append([InlineKeyboardButton("⬅️ Back to Menu", callback_data="nav:home")])
+            kb = InlineKeyboardMarkup(kb_rows)
             await safe_edit_callback_message(query, already_saved_text, reply_markup=kb, parse_mode='HTML')
             return
         
@@ -1302,6 +1922,26 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                     await ans
             except Exception:
                 pass
+
+            # Finalize screenshot proof if this receipt came from an image (Way 1)
+            staged_proof = getattr(transaction, 'proof_image_path', '') or ''
+            proof_fid = getattr(transaction, 'proof_file_id', '') or ''
+            has_proof_saved = False
+            proof_note = ""
+            if staged_proof or proof_fid:
+                from services.proof_service import finalize_proof_for_transaction
+                ext = os.path.splitext(staged_proof)[1] if staged_proof else ".jpg"
+                proof_res = await asyncio.to_thread(
+                    finalize_proof_for_transaction,
+                    tx_id=transaction.id,
+                    workspace_id=ws_id,
+                    src_path=staged_proof or None,
+                    file_id=proof_fid,
+                    ext=ext,
+                )
+                if proof_res.get("success"):
+                    has_proof_saved = True
+                    proof_note = "\n📸 <i>Proof screenshot saved &amp; backed up to Azure.</i>" if proof_res.get("azure_uploaded") else "\n📸 <i>Proof screenshot saved locally.</i>"
 
             # Record undo action so /undo and instant undo button work
             chat_id = None
@@ -1363,9 +2003,12 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                 f"🏷 {html.escape(transaction.category or 'General')}   📅 {html.escape(date_display)}\n"
                 f"💼 <b>Current Balance:</b> <b>{format_currency(current_bal_val)}</b>\n\n"
                 f"✅ <i>Saved to your database and backed up to cloud.</i>"
+                f"{proof_note}"
                 f"{budget_alert}"
             )
-            await safe_edit_callback_message(query, saved_text, reply_markup=get_quick_undo_keyboard(transaction.id), parse_mode='HTML')
+            await safe_edit_callback_message(query, saved_text, reply_markup=get_quick_undo_keyboard(transaction.id, has_proof=has_proof_saved), parse_mode='HTML')
+            if query.message and getattr(query.message, 'chat_id', None) is not None and getattr(query.message, 'message_id', None) is not None:
+                record_payment_message(ws_id, query.message.chat_id, query.message.message_id, transaction.id)
             from services.task_manager import schedule_debounced_backup
             schedule_debounced_backup(context.bot)
         else:
@@ -1393,7 +2036,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                     f"🏷 {html.escape(cat)}   📅 {html.escape(str(date_display))}\n"
                     f"💼 <b>Current Balance:</b> <b>{bal}</b>"
                 )
-                from telegram import InlineKeyboardButton, InlineKeyboardMarkup
                 kb = InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Save as New Entry", callback_data=f"force_save_p:{pending_id}")],
                     [InlineKeyboardButton(f"↩️ Undo #{existing['id']}", callback_data=f"undo_tx:{existing['id']}")],
@@ -1456,7 +2098,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         context.user_data['action'] = 'waiting_edit_pending_value'
         context.user_data['pending_id'] = pending_id
         context.user_data['pending_field'] = field
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         cancel_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel Edit", callback_data=f"ep_back:{pending_id}")]])
         prompts = {
             'amount': "Enter the new amount (e.g. <code>150</code>):",
@@ -1596,6 +2237,9 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         except Exception:
             pass
         pop_pending_transaction(pending_id, workspace_id=ws_id)
+        if transaction and getattr(transaction, 'proof_image_path', None):
+            from services.proof_service import cleanup_staged_file
+            cleanup_staged_file(transaction.proof_image_path)
         await safe_edit_callback_message(query, "❌ Receipt discarded.", reply_markup=get_back_to_menu_keyboard())
         return
 
@@ -1657,7 +2301,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         return
 
     elif action == "ws_new_prompt":
-        from telegram import InlineKeyboardMarkup, InlineKeyboardButton
         try:
             await query.answer()
         except Exception:
@@ -1773,7 +2416,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         except Exception:
             pass
 
-        from telegram import InlineKeyboardMarkup, InlineKeyboardButton
         await safe_edit_callback_message(
             query,
             f"✅ <b>Access Approved!</b>\n\n"
@@ -1837,7 +2479,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         except Exception:
             pass
 
-        from telegram import InlineKeyboardMarkup, InlineKeyboardButton
         await safe_edit_callback_message(
             query,
             f"❌ <b>Access Request Denied</b>\n\n"
@@ -1944,7 +2585,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         display = (target_user['display_name'] if target_user else None) or f"User {target_uid}"
         ws_obj = get_workspace_by_id(ws_id) if ws_id else None
         ws_title = (ws_obj.title if ws_obj and ws_obj.title else None) or "this workspace"
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         confirm_markup = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("❌ Yes, Remove", callback_data=f"perm_remove_confirm:{target_uid}"),
@@ -2100,7 +2740,6 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         if not is_owner(update):
             await query.answer("⛔ Only the bot owner can manage settings.", show_alert=True)
             return
-        from telegram import InlineKeyboardMarkup, InlineKeyboardButton
         prompt_text = (
             "➕ <b>Add Restricted User</b>\n\n"
             "Restricted users are strictly prohibited from receiving Owner status.\n\n"
@@ -2309,10 +2948,9 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         if tx_id is None:
             await query.answer("❌ Invalid button data.", show_alert=True)
             return
-        from database.queries import can_user_modify_transaction
         caller_id = update.effective_user.id if update.effective_user else None
         caller_role = ws_ctx.role if ws_ctx else 'member'
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
             await query.answer("⛔ You can only undo payments that you recorded.", show_alert=True)
             return
         tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
@@ -2392,6 +3030,8 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                 reply_markup=get_quick_undo_keyboard(tx.id),
                 parse_mode='HTML'
             )
+            if query.message and getattr(query.message, 'chat_id', None) is not None and getattr(query.message, 'message_id', None) is not None:
+                record_payment_message(ws_id, query.message.chat_id, query.message.message_id, tx.id)
             from services.task_manager import schedule_debounced_backup
             schedule_debounced_backup(context.bot)
         return
@@ -2421,7 +3061,9 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                 return
             if success:
                 response = format_success_message(transaction)
-                await query.edit_message_text(response, parse_mode='HTML')
+                await query.edit_message_text(response, reply_markup=get_quick_undo_keyboard(transaction.id), parse_mode='HTML')
+                if query.message and getattr(query.message, 'chat_id', None) is not None and getattr(query.message, 'message_id', None) is not None:
+                    record_payment_message(ws_id, query.message.chat_id, query.message.message_id, transaction.id)
                 from services.task_manager import schedule_debounced_backup
                 schedule_debounced_backup(context.bot)
             else:
@@ -2443,9 +3085,8 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         if not feature_allowed(ws_id, caller_id, "edit_own"):
             await query.answer("⛔ Edit is restricted for your role in this workspace.", show_alert=True)
             return
-        from database.queries import can_user_modify_transaction
         caller_role = ws_ctx.role if ws_ctx else 'member'
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
             await query.answer("⛔ You can only edit payments that you recorded.", show_alert=True)
             return
         tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
@@ -2474,9 +3115,8 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         if not feature_allowed(ws_id, caller_id, "delete_own"):
             await query.answer("⛔ Delete is restricted for your role in this workspace.", show_alert=True)
             return
-        from database.queries import can_user_modify_transaction
         caller_role = ws_ctx.role if ws_ctx else 'member'
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
             await query.answer("⛔ You can only delete payments that you recorded.", show_alert=True)
             return
         await query.answer()
@@ -2523,10 +3163,9 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         if tx_id is None:
             await query.answer("❌ Invalid button data.", show_alert=True)
             return
-        from database.queries import can_user_modify_transaction
         caller_id = update.effective_user.id if update.effective_user else None
         caller_role = ws_ctx.role if ws_ctx else 'member'
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
             await query.answer("⛔ You can only edit payments that you recorded.", show_alert=True)
             return
         
@@ -2560,10 +3199,9 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
         if tx_id is None:
             await query.answer("❌ Invalid button data.", show_alert=True)
             return
-        from database.queries import can_user_modify_transaction
         caller_id = update.effective_user.id if update.effective_user else None
         caller_role = ws_ctx.role if ws_ctx else 'member'
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
             await query.answer("⛔ You can only delete payments that you recorded.", show_alert=True)
             return
         await query.answer("✅ Delete Confirmed!", show_alert=False)
@@ -2748,8 +3386,7 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
 
         caller_id = get_effective_user_id(update)
         caller_role = ws_ctx.role if ws_ctx else 'member'
-        from database.queries import can_user_modify_transaction
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id):
             await query.answer("⛔ You can only edit payments that you recorded.", show_alert=True)
             return
 
@@ -3035,8 +3672,9 @@ def format_success_message(t) -> str:
         if ws_obj and ws_obj.title:
             ws_part = f"🏢 <b>Ledger:</b> {html.escape(ws_obj.title)}\n"
 
+    id_tag = f" <code>#{t.id}</code>" if getattr(t, 'id', None) else ""
     return (
-        f"✅ <b>{icon}</b>\n\n"
+        f"✅ <b>{icon}</b>{id_tag}\n\n"
         f"{ws_part}"
         f"👤 <b>{person_label}:</b> {person_name}\n"
         f"💵 <b>Amount:</b> <b>{amt}</b>{app_part}\n"
@@ -3149,8 +3787,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif cmd_lower in (r'\sort', 'sort', '/sort'):
         await sort_command(update, context)
         return
-    elif cmd_lower in (r'\details', 'details', '/details', 'ids', '/ids'):
+    elif cmd_token in (r'\details', 'details', '/details', 'ids', '/ids'):
+        parts = text.split(maxsplit=1)
+        context.args = parts[1].split() if len(parts) > 1 else []
         await details_command(update, context)
+        return
+    elif cmd_token in (r'\proof', 'proof', '/proof', r'\viewproof', 'viewproof', '/viewproof'):
+        from bot.commands import proof_command
+        parts = text.split(maxsplit=1)
+        context.args = parts[1].split() if len(parts) > 1 else []
+        await proof_command(update, context)
+        return
+    elif cmd_token in (r'\attach', 'attach', '/attach', r'\attachproof', 'attachproof', '/attachproof'):
+        from bot.commands import attach_command
+        parts = text.split(maxsplit=1)
+        context.args = parts[1].split() if len(parts) > 1 else []
+        await attach_command(update, context)
         return
     elif cmd_lower in (r'\menu', 'menu', '/menu', 'cafeteria', '/cafeteria', 'canteen', '/canteen'):
         from bot.commands import menu_command
@@ -3239,7 +3891,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         member_actions = {
             'waiting_edit_id', 'waiting_delete_id', 'waiting_edit_value',
             'waiting_edit_pending_value', 'waiting_payee_amount',
-            'waiting_quick_text', 'waiting_cafe_custom_amount'
+            'waiting_quick_text', 'waiting_cafe_custom_amount',
+            'waiting_attach_proof'
         }
         if pending_action in member_actions:
             if not await require_member(update):
@@ -3248,6 +3901,23 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not await require_admin(update):
                 return
     
+    if pending_action == 'waiting_attach_proof':
+        attach_tx_id = context.user_data.get('attach_tx_id')
+        if text.lower() in ('cancel', '/cancel', 'stop', 'exit'):
+            context.user_data.pop('action', None)
+            context.user_data.pop('attach_tx_id', None)
+            context.user_data.pop('attach_ws_id', None)
+            await update.message.reply_text("❌ <b>Proof attachment cancelled.</b>", reply_markup=get_back_to_menu_keyboard(), parse_mode='HTML')
+            return
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="attach_tx_cancel")]])
+        await update.message.reply_text(
+            f"📎 Waiting for a <b>screenshot image</b> to attach to Payment #{attach_tx_id}.\n"
+            "Please send a photo/image now, or tap <b>Cancel</b>.",
+            reply_markup=cancel_kb,
+            parse_mode='HTML'
+        )
+        return
+
     if pending_action == 'waiting_edit_id':
         clean_id_str = text.replace('#', '').strip()
         if clean_id_str.isdigit():
@@ -3263,8 +3933,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if tx:
                 caller_id = update.effective_user.id if update.effective_user else None
                 caller_role = getattr(context, 'user_role', None) or (ws_ctx.role if ws_ctx else 'member')
-                from database.queries import can_user_modify_transaction
-                if not can_user_modify_transaction(tx['id'], caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+                if not _db_queries.can_user_modify_transaction(tx['id'], caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
                     await update.message.reply_text("⛔ You can only edit payments that you recorded.")
                     return
                 tx_id = tx['id']
@@ -3301,8 +3970,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if tx:
                 caller_id = update.effective_user.id if update.effective_user else None
                 caller_role = getattr(context, 'user_role', None) or (ws_ctx.role if ws_ctx else 'member')
-                from database.queries import can_user_modify_transaction
-                if not can_user_modify_transaction(tx['id'], caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+                if not _db_queries.can_user_modify_transaction(tx['id'], caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
                     await update.message.reply_text("⛔ You can only delete payments that you recorded.")
                     return
                 tx_id = tx['id']
@@ -3328,8 +3996,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tx_id = context.user_data.get('edit_tx_id')
         caller_id = update.effective_user.id if update.effective_user else None
         caller_role = getattr(context, 'user_role', None) or (ws_ctx.role if ws_ctx else 'member')
-        from database.queries import can_user_modify_transaction
-        if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+        if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
             context.user_data.pop('action', None)
             context.user_data.pop('edit_tx_id', None)
             context.user_data.pop('edit_field', None)
@@ -3443,8 +4110,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if tx_id:
             caller_id = update.effective_user.id if update.effective_user else None
             caller_role = getattr(context, 'user_role', None) or (ws_ctx.role if ws_ctx else 'member')
-            from database.queries import can_user_modify_transaction
-            if not can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
+            if not _db_queries.can_user_modify_transaction(tx_id, caller_id, caller_role, workspace_id=ws_id) and not is_admin_user(update):
                 await update.message.reply_text("⛔ You can only edit payments that you recorded.")
                 return
             tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
@@ -3775,7 +4441,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ws_obj = get_workspace_by_id(ws_id)
                 if ws_obj and ws_obj.title:
                     ws_line = f"🏢 <b>Ledger:</b> {html.escape(ws_obj.title)}\n"
-            await update.message.reply_text(
+            sent_msg = await update.message.reply_text(
                 f"✅ <b>Payment Saved! #{tx.id}</b>\n"
                 f"{ws_line}"
                 "━━━━━━━━━━━━━━\n"
@@ -3785,6 +4451,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=get_quick_undo_keyboard(tx.id),
                 parse_mode='HTML'
             )
+            if sent_msg and getattr(sent_msg, 'message_id', None) is not None:
+                record_payment_message(ws_id, chat_id, sent_msg.message_id, tx.id)
             from services.task_manager import schedule_debounced_backup
             schedule_debounced_backup(context.bot)
             return
@@ -3823,8 +4491,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if is_cafeteria_payment(transaction.person_name, transaction.upi_id, transaction.ocr_text):
                         markup = get_cafeteria_selection_keyboard(transaction.id, transaction.amount)
                         response += "\n\n🍽️ <b>Cafeteria Bill Detected!</b> Select your menu item below:"
+                    else:
+                        markup = get_quick_undo_keyboard(transaction.id, has_proof=False)
 
-                    await update.message.reply_text(response, reply_markup=markup, parse_mode='HTML')
+                    sent_msg = await update.message.reply_text(response, reply_markup=markup, parse_mode='HTML')
+                    if sent_msg and getattr(sent_msg, 'message_id', None) is not None:
+                        record_payment_message(ws_id, chat_id, sent_msg.message_id, transaction.id)
                     from services.task_manager import schedule_debounced_backup
                     schedule_debounced_backup(context.bot)
                 else:

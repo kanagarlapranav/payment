@@ -16,13 +16,16 @@ A 24/7 autonomous financial companion and personal ledger bot built on Telegram.
   - Full tenant isolation across personal chats and group chats, preventing cross-tenant leakage.
   - Granular role hierarchy: **Owner** (all permissions & global recovery), **Admin** (workspace settings, invites, role delegation), **Member** (log transactions, edits, cafeteria items), and **Viewer** (read-only views & dashboard metrics).
   - Cryptographically secure invite tokens with usage limits and expiration timestamps.
-- **Cloud Backup & Disaster Recovery (Backup Format v2)**:
+- **Cloud Backup & Disaster Recovery (Backup Format v2 & Azure Blob Storage)**:
   - Atomic JSON backups with SHA-256 manifest checksums, database schema versioning, and monotonic cloud revision tracking.
+  - Automatic daily hot SQLite snapshots (`payment-YYYY-MM-DD-HHMM.db`) to a private Azure Blob Storage container (`payment-backups`) using SQLite's Online Backup API with automatic 14-backup retention.
+  - Persistent screenshot proof storage in `data/proofs/` (with Telegram `file_id` + Azure Blob backup to `payment-proofs`), supporting both screenshot-first and payment-first attachment flows.
   - Per-tenant scoped backups for group chats and global disaster-recovery backups for bot owner.
   - Automatic restore on fresh/wiped instances: restores only when the database is completely empty and uninitialized. If restore fails on an empty database, sets `backup_blocked=true` to prevent wiping cloud state until valid data is entered.
 - **JobQueue Scheduler**:
   - Uses `python-telegram-bot` `JobQueue` with `ZoneInfo("Asia/Kolkata")`.
   - Daily Financial Digest sent automatically at `DAILY_DIGEST_TIME` (default: `22:00` IST) with 3-attempt exponential retry and idempotent sent tracking.
+  - Daily Azure Blob Storage backup at `AZURE_BACKUP_TIME` (default: `02:00` IST) retaining the latest 14 database snapshots and syncing any unuploaded proof screenshots.
   - Periodic dirty backup retry job (every 60s) and tombstone purge maintenance job (every 24h).
 - **Security & Authorization**:
   - Protected web dashboard utilizing 60-second single-use one-time login codes exchanged via `/auth?code=...` for `HttpOnly`, `SameSite=Strict`, `Secure` 30-minute session cookies with live membership revalidation.
@@ -67,6 +70,13 @@ DEFAULT_TIMEZONE=Asia/Kolkata
 DAILY_DIGEST_TIME=22:00
 PORT=10000
 RENDER_EXTERNAL_URL=https://your-service-name.onrender.com
+
+# Optional: Azure Blob Storage Daily Backups & Proof Screenshots
+AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=your_storage_account_name;AccountKey=YOUR_AZURE_STORAGE_ACCOUNT_KEY_PLACEHOLDER;EndpointSuffix=core.windows.net
+AZURE_BACKUP_CONTAINER=payment-backups
+AZURE_PROOF_CONTAINER=payment-proofs
+AZURE_BACKUP_TIME=02:00
+AZURE_BACKUP_RETENTION_COUNT=14
 ```
 
 ### 4. Running the Bot
@@ -123,6 +133,29 @@ If Render restarts or wipes its ephemeral storage disk:
 2. It automatically requests the latest valid v2 JSON backup from the Telegram Cloud backup channel / pinned messages.
 3. If Telegram cloud backup is unreachable, it falls back to the local `data/backup_v2.json` (verifying SHA-256 checksums and sequence integrity).
 4. If neither is available, it sets `backup_blocked=true` to prevent uploading blank databases until the user manually restores or inputs the first verified transaction.
+
+---
+
+## 🟦 Azure Blob Storage Backup & Restore
+
+### Manual Backup & Proof Sync
+Run one hot SQLite backup and proof sync immediately without stopping the bot:
+```bash
+python backup.py
+```
+
+### Restoring on a New VM
+1. Clone the repository, set up `venv`, install `requirements.txt`, and create `.env` with `AZURE_STORAGE_CONNECTION_STRING` (and `AZURE_BACKUP_CONTAINER` / `AZURE_PROOF_CONTAINER`).
+2. List available database backups:
+   ```bash
+   python restore.py --list
+   ```
+3. Download the latest verified SQLite database and all proof screenshots:
+   ```bash
+   python restore.py
+   ```
+   *(Pass `--blob payment-YYYY-MM-DD-HHMM.db` to pick a specific backup, or `--force` if replacing an existing non-empty database.)*
+4. Start the bot (`python app.py` or `sudo systemctl start payment-tracker`).
 
 ---
 

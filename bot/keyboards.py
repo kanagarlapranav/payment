@@ -152,16 +152,24 @@ def get_monthly_closing_keyboard(year: int, month: int, is_closed: bool = False,
     ])
     return InlineKeyboardMarkup(keyboard)
 
-def get_transaction_detail_keyboard(tx_id: int, role: str = "member"):
-    """Returns the Transaction Detail keyboard with Edit, Delete, Duplicate, and Back."""
+def get_transaction_detail_keyboard(tx_id: int, role: str = "member", has_proof: bool = False):
+    """Returns the Transaction Detail keyboard with Proof, Edit, Delete, Duplicate, and Back."""
     keyboard = []
+    if has_proof:
+        keyboard.append([
+            InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{tx_id}")
+        ])
     if role in ("member", "admin", "owner"):
         keyboard.append([
             InlineKeyboardButton("✏️ Edit", callback_data=f"edit_tx:{tx_id}"),
             InlineKeyboardButton("🗑️ Delete", callback_data=f"delete_tx:{tx_id}")
         ])
+        attach_label = "🔄 Replace Proof" if has_proof else "📎 Attach Proof"
         keyboard.append([
             InlineKeyboardButton("📋 Duplicate", callback_data=f"dup_tx:{tx_id}"),
+            InlineKeyboardButton(attach_label, callback_data=f"attach_tx:{tx_id}")
+        ])
+        keyboard.append([
             InlineKeyboardButton("⬅️ Back", callback_data="nav:history:1:ALL")
         ])
     else:
@@ -257,14 +265,59 @@ def get_category_picker_keyboard(pending_id: str):
     keyboard.append([InlineKeyboardButton("🔙 Back to Receipt", callback_data=f"ep_back:{pending_id}")])
     return InlineKeyboardMarkup(keyboard)
 
-def get_quick_undo_keyboard(tx_id: int):
-    """Returns an inline Undo button for a newly saved transaction."""
-    keyboard = [
+def get_quick_undo_keyboard(tx_id: int, has_proof: bool = False):
+    """Returns an inline Undo button (and proof view/attach action) for a newly saved transaction."""
+    keyboard = []
+    if has_proof:
+        keyboard.append([
+            InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{tx_id}")
+        ])
+    else:
+        keyboard.append([
+            InlineKeyboardButton("📎 Attach Proof", callback_data=f"attach_tx:{tx_id}")
+        ])
+    keyboard.append([
+        InlineKeyboardButton("↩️ Undo", callback_data=f"undo_tx:{tx_id}"),
+        InlineKeyboardButton("🏠 Menu", callback_data="nav:home")
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def get_proof_replace_keyboard(token: str) -> InlineKeyboardMarkup:
+    """Returns confirmation buttons when attaching a second proof to an already-proved payment."""
+    return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("↩️ Undo", callback_data=f"undo_tx:{tx_id}"),
-            InlineKeyboardButton("🏠 Menu", callback_data="nav:home")
+            InlineKeyboardButton("🔄 Replace Old Proof", callback_data=f"proof_replace:{token}"),
+            InlineKeyboardButton("❌ Keep Existing", callback_data=f"proof_keep:{token}")
         ]
-    ]
+    ])
+
+
+def get_unmatched_proof_keyboard(token: str) -> InlineKeyboardMarkup:
+    """Returns actions when an incoming screenshot could not be automatically matched."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📎 Attach to Existing Payment", callback_data=f"proof_pick_list:{token}")
+        ],
+        [
+            InlineKeyboardButton("🔍 Retry Scan", callback_data=f"proof_scan_new:{token}"),
+            InlineKeyboardButton("🗑️ Discard Image", callback_data=f"proof_discard:{token}")
+        ]
+    ])
+
+
+def get_proof_tx_picker_keyboard(token: str, transactions: list) -> InlineKeyboardMarkup:
+    """Returns a selection list of recent payments to attach a staged proof image."""
+    from utils.currency import format_currency
+    keyboard = []
+    for t in transactions[:6]:
+        person = (t.get('person_name') or t.get('transaction_type', ''))[:12]
+        badge = "🟢" if t.get('transaction_type') == 'RECEIVED' else "🔴"
+        amt = format_currency(t.get('amount', 0))
+        proof_tag = " 📎" if (t.get('proof_image_path') or t.get('proof_file_id') or t.get('proof_blob_name')) else ""
+        label = f"#{t['id']} {badge} {person} - {amt}{proof_tag}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"proof_attach_sel:{token}:{t['id']}")])
+    keyboard.append([InlineKeyboardButton("🗑️ Discard Image", callback_data=f"proof_discard:{token}")])
     return InlineKeyboardMarkup(keyboard)
 
 def get_quick_add_keyboard(top_payees: list = None):
@@ -322,7 +375,8 @@ def get_history_paginated_keyboard(page: int, total_pages: int, filter_type: str
                 amt = int(float(r.get('amount', 0)))
             except Exception:
                 amt = 0
-            label = f"#{idx} {badge} ₹{amt}"
+            proof_tag = " 📎" if (r.get('proof_image_path') or r.get('proof_file_id') or r.get('proof_blob_name')) else ""
+            label = f"#{idx} {badge} ₹{amt}{proof_tag}"
             row_buttons.append(InlineKeyboardButton(label, callback_data=f"tx_view:{r['id']}"))
             if len(row_buttons) == 2:
                 keyboard.append(row_buttons)

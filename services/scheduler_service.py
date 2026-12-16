@@ -411,11 +411,56 @@ async def tombstone_purge_job(context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"Tombstone purge job notice: {e}")
 
 
+def parse_azure_backup_time() -> time:
+    """Parses AZURE_BACKUP_TIME string (e.g. '02:00') into a timezone-aware datetime.time."""
+    try:
+        raw = str(getattr(config, "AZURE_BACKUP_TIME", "02:00") or "02:00").strip()
+        parts = raw.split(":")
+        hour = int(parts[0])
+        minute = int(parts[1]) if len(parts) > 1 else 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError("Hour or minute out of range")
+        return time(hour=hour, minute=minute, tzinfo=IST_TZ)
+    except Exception as e:
+        logger.warning(f"Invalid AZURE_BACKUP_TIME ({e}), defaulting to 02:00 IST.")
+        return time(hour=2, minute=0, tzinfo=IST_TZ)
+
+
+async def azure_daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
+    """
+    PTB JobQueue handler for the daily SQLite + proof backup to Azure Blob Storage.
+    Runs non-blocking in a worker thread; failures are logged clearly and never crash the bot.
+    """
+    try:
+        from services.azure_backup_service import backup_database_to_azure
+
+        res = await asyncio.to_thread(backup_database_to_azure)
+        if res.get("disabled"):
+            logger.debug("Daily Azure backup skipped: Azure Storage not configured.")
+        elif res.get("success"):
+            logger.info(
+                f"Daily Azure backup completed: {res.get('blob_name')} "
+                f"(pruned={len(res.get('deleted_old_backups', []))}, proofs_synced={res.get('proofs_synced', 0)})"
+            )
+        else:
+            logger.warning(f"Daily Azure backup reported error: {res.get('error')}")
+    except Exception as e:
+        logger.error(f"Daily Azure backup job failed unexpectedly: {e}", exc_info=True)
+
+
 def register_scheduler_jobs(application):
     """Registers all recurring and daily scheduled jobs with python-telegram-bot's JobQueue."""
     if not hasattr(application, "job_queue") or application.job_queue is None:
         logger.warning("Application has no JobQueue initialized. Scheduled jobs cannot be registered.")
         return
+
+    azure_backup_time = parse_azure_backup_time()
+    logger.info(f"Registering daily Azure Blob backup job at {azure_backup_time.strftime('%H:%M')} IST...")
+    application.job_queue.run_daily(
+        azure_daily_backup_job,
+        time=azure_backup_time,
+        name="azure_daily_backup_job"
+    )
 
     digest_time = parse_digest_time()
     logger.info(f"Registering daily digest job at {digest_time.strftime('%H:%M')} IST...")

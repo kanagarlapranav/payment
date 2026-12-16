@@ -27,7 +27,7 @@ READ_ONLY_COMMANDS = {
     "start", "balance", "today", "history", "last5", "recent", "details", "ids",
     "date", "search", "find", "amount", "amt", "monthly", "stats", "filter",
     "sort", "chatid", "help", "menu", "cafeteria", "canteen", "cafestats",
-    "cafespends", "budget", "digest", "status"
+    "cafespends", "budget", "digest", "status", "proof", "viewproof"
 }
 
 ADMIN_COMMANDS = {
@@ -48,10 +48,10 @@ COMMAND_ROLE_POLICY = {
     "cafeteria": "viewer", "canteen": "viewer", "cafestats": "viewer",
     "cafespends": "viewer", "budget": "viewer", "digest": "viewer",
     "status": "viewer", "members": "viewer", "workspace": "viewer", "workspaces": "viewer",
-    "join": "viewer",
+    "join": "viewer", "proof": "viewer", "viewproof": "viewer",
 
     # Member & above (Mutation: Logging Payments, Self-Edit/Delete, Self-Undo, Self-Export)
-    "quick_add": "member",
+    "quick_add": "member", "attach": "member", "attachproof": "member",
     "edit": "member", "delete": "member", "undo": "member", "revert": "member",
     "dashboard": "member", "export": "member", "report": "member", "statement": "member",
 
@@ -77,10 +77,15 @@ CALLBACK_ROLE_POLICY = {
     # Viewer & above (Read-Only)
     "nav": "viewer", "filter": "viewer", "sort": "viewer",
     "cafe_stats": "viewer", "cafe_view_menu": "viewer", "tx_view": "viewer",
+    "tx_proof": "viewer",
     "ws_switch": "viewer", "ws_reset": "viewer", "ws_reset_menu": "viewer", "menu_main": "viewer",
 
     # Member & above
     "ws_new_prompt": "member",
+    "attach_tx": "member", "attach_tx_cancel": "member", "attach_p": "member",
+    "proof_replace": "member", "proof_keep": "member",
+    "proof_pick_list": "member", "proof_attach_sel": "member",
+    "proof_scan_new": "member", "proof_discard": "member",
     "save_p": "member", "force_save_p": "member", "edit_p": "member",
     "ep_field": "member", "ep_back": "member", "cat_p": "member",
     "set_pcat": "member", "cancel_p": "member", "quick_add": "member",

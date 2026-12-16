@@ -20,6 +20,7 @@ _TEST_LOG_DIR = _TEST_DATA_DIR / "logs"
 
 # Ensure test subdirectories exist
 (_TEST_DATA_DIR / "images").mkdir(parents=True, exist_ok=True)
+(_TEST_DATA_DIR / "proofs").mkdir(parents=True, exist_ok=True)
 _TEST_LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Set environment variables BEFORE any application module is imported
@@ -27,11 +28,13 @@ os.environ["PAYMENT_TRACKER_ENV"] = "test"
 os.environ["DATA_DIR"] = str(_TEST_DATA_DIR)
 os.environ["DATABASE_PATH"] = str(_TEST_DB_PATH)
 os.environ["BACKUP_JSON_PATH"] = str(_TEST_BACKUP_PATH)
+os.environ["PROOF_DIR"] = str(_TEST_DATA_DIR / "proofs")
 os.environ["LOG_DIR"] = str(_TEST_LOG_DIR)
 os.environ["TELEGRAM_USER_ID"] = "123456789"
 os.environ["TELEGRAM_GROUP_ID"] = "-100123456789"
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["GDRIVE_BACKUP_ENABLED"] = "false"
+os.environ["AZURE_STORAGE_CONNECTION_STRING"] = ""
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 prod_dir = (BASE_DIR / "data").resolve()
@@ -44,7 +47,9 @@ config.DATA_DIR = _TEST_DATA_DIR
 config.DB_PATH = _TEST_DB_PATH
 config.BACKUP_JSON_PATH = _TEST_BACKUP_PATH
 config.IMAGE_DIR = _TEST_DATA_DIR / "images"
+config.PROOF_DIR = _TEST_DATA_DIR / "proofs"
 config.LOG_DIR = _TEST_LOG_DIR
+config.AZURE_STORAGE_CONNECTION_STRING = ""
 
 import database.db
 database.db.DB_PATH = _TEST_DB_PATH
@@ -84,6 +89,9 @@ def ensure_test_database_isolation(monkeypatch, tmp_path):
     monkeypatch.setattr("config.DATA_DIR", _TEST_DATA_DIR)
     monkeypatch.setattr("config.DB_PATH", _TEST_DB_PATH)
     monkeypatch.setattr("config.BACKUP_JSON_PATH", _TEST_BACKUP_PATH)
+    monkeypatch.setattr("config.PROOF_DIR", _TEST_DATA_DIR / "proofs")
+    monkeypatch.setattr("config.IMAGE_DIR", _TEST_DATA_DIR / "images")
+    monkeypatch.setattr("config.AZURE_STORAGE_CONNECTION_STRING", "")
     monkeypatch.setattr("database.db.DB_PATH", _TEST_DB_PATH)
     monkeypatch.setattr("services.backup_service.DB_PATH", _TEST_DB_PATH)
     monkeypatch.setattr("services.backup_service.BACKUP_JSON_PATH", _TEST_BACKUP_PATH)

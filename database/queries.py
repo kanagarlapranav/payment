@@ -1088,12 +1088,40 @@ def insert_transaction_with_balance(t: Transaction) -> int:
             cursor.execute("PRAGMA table_info(transactions)")
             t_cols = [r[1] for r in cursor.fetchall()]
             has_uid_col = "telegram_user_id" in t_cols
+            has_proof_cols = all(
+                c in t_cols for c in ("proof_image_path", "proof_file_id", "proof_blob_name", "proof_uploaded_at")
+            )
             t_user_id = getattr(t, 'telegram_user_id', None)
+            p_img_path = getattr(t, 'proof_image_path', '') or ''
+            p_file_id = getattr(t, 'proof_file_id', '') or ''
+            p_blob_name = getattr(t, 'proof_blob_name', '') or ''
+            p_uploaded_at = getattr(t, 'proof_uploaded_at', None)
 
             date_val = str(t.transaction_date) if t.transaction_date is not None else None
             time_val = str(t.transaction_time) if t.transaction_time is not None else None
 
-            if has_uid_col:
+            if has_uid_col and has_proof_cols:
+                query = '''
+                    INSERT INTO transactions (
+                        transaction_type, amount, person_name, sender_name, recipient_name,
+                        upi_id, phone_number, transaction_date, transaction_time, reference_number,
+                        transaction_id, payment_app, bank_name, bank_account, payment_status,
+                        category, balance_before, balance_after, ocr_text, original_image_path,
+                        proof_image_path, proof_file_id, proof_blob_name, proof_uploaded_at,
+                        telegram_message_id, telegram_chat_id, telegram_user_id, uid, workspace_id, deleted_at,
+                        occurred_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                '''
+                values = (
+                    t.transaction_type, t.amount, t.person_name, t.sender_name, t.recipient_name,
+                    t.upi_id, t.phone_number, date_val, time_val, t.reference_number,
+                    t.transaction_id, t.payment_app, t.bank_name, t.bank_account, t.payment_status,
+                    category, 0.0, 0.0, t.ocr_text, t.original_image_path,
+                    p_img_path, p_file_id, p_blob_name, p_uploaded_at,
+                    t.telegram_message_id, t.telegram_chat_id, t_user_id, tx_uid, ws_id, getattr(t, 'deleted_at', None),
+                    occurred_at, created_at, updated_at
+                )
+            elif has_uid_col:
                 query = '''
                     INSERT INTO transactions (
                         transaction_type, amount, person_name, sender_name, recipient_name,
@@ -1558,7 +1586,8 @@ ALLOWED_UPDATE_COLUMNS = {
     'amount', 'transaction_type', 'person_name', 'sender_name', 'recipient_name',
     'payment_app', 'transaction_date', 'transaction_time', 'bank_name',
     'reference_number', 'category', 'payment_status',
-    'occurred_at', 'ocr_text'
+    'occurred_at', 'ocr_text',
+    'original_image_path', 'proof_image_path', 'proof_file_id', 'proof_blob_name', 'proof_uploaded_at'
 }
 
 def update_transaction(tx_id: int, updates: dict, workspace_id: str) -> bool:
@@ -2412,8 +2441,9 @@ def migrate_workspace_chat_id(old_chat_id: int | str, new_chat_id: int | str) ->
                 "UPDATE workspaces SET chat_id = ?, chat_type = 'supergroup', updated_at = ? WHERE chat_id = ?",
                 (int(new_chat_id), now_utc, int(old_chat_id))
             )
-            # Update any chat_id references in undo_log
+            # Update any chat_id references in undo_log and payment_messages
             cursor.execute("UPDATE undo_log SET chat_id = ? WHERE chat_id = ?", (int(new_chat_id), int(old_chat_id)))
+            cursor.execute("UPDATE payment_messages SET chat_id = ? WHERE chat_id = ?", (str(new_chat_id), str(old_chat_id)))
             conn.commit()
             from utils.telemetry import increment_metric
             increment_metric("chat_migrations")
@@ -2427,6 +2457,272 @@ def get_active_workspaces() -> list:
         cursor = conn.cursor()
         cursor.execute("SELECT id, chat_id, chat_type, title, is_active, created_at, updated_at FROM workspaces WHERE is_active = 1")
         return [RowDict(row) for row in cursor.fetchall()]
+
+
+def has_transaction_proof(tx: Any) -> bool:
+    """Returns True if a transaction dict or object has any attached proof screenshot reference."""
+    if not tx:
+        return False
+    if isinstance(tx, dict):
+        return bool(tx.get('proof_image_path') or tx.get('proof_file_id') or tx.get('proof_blob_name'))
+    return bool(
+        getattr(tx, 'proof_image_path', None)
+        or getattr(tx, 'proof_file_id', None)
+        or getattr(tx, 'proof_blob_name', None)
+    )
+
+
+def attach_proof_to_transaction(
+    tx_id: int,
+    workspace_id: str,
+    proof_image_path: str = "",
+    proof_file_id: str = "",
+    proof_blob_name: str = "",
+) -> bool:
+    """Attaches or replaces proof metadata on an active transaction strictly scoped to workspace_id."""
+    if not tx_id or not workspace_id or not str(workspace_id).strip():
+        return False
+    ws_id = str(workspace_id).strip()
+    default_ws = get_default_workspace_id()
+    now_utc = utc_now_iso()
+    with LEDGER_LOCK:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            ws_clause = "(workspace_id = ? OR workspace_id IS NULL)" if ws_id == default_ws else "workspace_id = ?"
+            cursor.execute(
+                f"SELECT id FROM transactions WHERE id = ? AND deleted_at IS NULL AND {ws_clause}",
+                (int(tx_id), ws_id),
+            )
+            if not cursor.fetchone():
+                return False
+            cursor.execute(
+                f"""
+                UPDATE transactions
+                SET proof_image_path = ?,
+                    original_image_path = ?,
+                    proof_file_id = ?,
+                    proof_blob_name = ?,
+                    proof_uploaded_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND deleted_at IS NULL AND {ws_clause}
+                """,
+                (
+                    str(proof_image_path or ""),
+                    str(proof_image_path or ""),
+                    str(proof_file_id or ""),
+                    str(proof_blob_name or ""),
+                    now_utc,
+                    now_utc,
+                    int(tx_id),
+                    ws_id,
+                ),
+            )
+            updated = cursor.rowcount > 0
+            if updated:
+                increment_revision_and_mark_dirty(conn)
+            conn.commit()
+            return updated
+
+
+def update_transaction_proof_blob(tx_id: int, workspace_id: str, proof_blob_name: str) -> bool:
+    """Stores the Azure Blob Storage object name for an existing transaction proof, strictly workspace-scoped."""
+    if not tx_id or not workspace_id or not proof_blob_name:
+        return False
+    ws_id = str(workspace_id).strip()
+    default_ws = get_default_workspace_id()
+    now_utc = utc_now_iso()
+    with LEDGER_LOCK:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            ws_clause = "(workspace_id = ? OR workspace_id IS NULL)" if ws_id == default_ws else "workspace_id = ?"
+            cursor.execute(
+                f"""
+                UPDATE transactions
+                SET proof_blob_name = ?, updated_at = ?
+                WHERE id = ? AND deleted_at IS NULL AND {ws_clause}
+                """,
+                (str(proof_blob_name), now_utc, int(tx_id), ws_id),
+            )
+            ok = cursor.rowcount > 0
+            if ok:
+                increment_revision_and_mark_dirty(conn)
+            conn.commit()
+            return ok
+
+
+def record_payment_message(
+    workspace_id: str,
+    chat_id: int | str,
+    message_id: int | str,
+    transaction_id: int,
+) -> None:
+    """Records a bot-sent payment/detail message ID mapped to a transaction ID for reply-based proof attachment."""
+    if not workspace_id or chat_id is None or message_id is None or not transaction_id:
+        return
+    try:
+        with LEDGER_LOCK:
+            with get_db_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO payment_messages (workspace_id, chat_id, message_id, transaction_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (str(workspace_id).strip(), str(chat_id), str(message_id), int(transaction_id), utc_now_iso()),
+                )
+                conn.commit()
+    except Exception as e:
+        logger.debug(f"Notice recording payment message mapping: {e}")
+
+
+def resolve_transaction_from_reply(
+    chat_id: int | str,
+    reply_message_id: int | str,
+    workspace_id: str,
+    reply_text: str = "",
+) -> Optional[dict]:
+    """
+    Resolves a replied-to Telegram message to an active transaction in the given workspace.
+    Checks:
+      1. payment_messages mapping table (scoped to workspace_id).
+      2. transactions.telegram_chat_id + telegram_message_id (scoped to workspace_id).
+      3. Explicit payment ID pattern in bot message text (scoped via get_transaction_by_id).
+    """
+    if not workspace_id or not str(workspace_id).strip():
+        return None
+    ws_id = str(workspace_id).strip()
+    default_ws = get_default_workspace_id()
+
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        # 1. Lookup in payment_messages
+        if chat_id is not None and reply_message_id is not None:
+            cursor.execute(
+                """
+                SELECT transaction_id FROM payment_messages
+                WHERE chat_id = ? AND message_id = ? AND workspace_id = ?
+                LIMIT 1
+                """,
+                (str(chat_id), str(reply_message_id), ws_id),
+            )
+            pm_row = cursor.fetchone()
+            if pm_row:
+                tx = get_transaction_by_id(int(pm_row["transaction_id"]), workspace_id=ws_id)
+                if tx:
+                    return tx
+
+            # 2. Lookup by user's original message_id stored on transactions
+            ws_clause = "(workspace_id = ? OR workspace_id IS NULL)" if ws_id == default_ws else "workspace_id = ?"
+            cursor.execute(
+                f"""
+                SELECT * FROM transactions
+                WHERE telegram_chat_id = ? AND telegram_message_id = ?
+                  AND deleted_at IS NULL AND {ws_clause}
+                ORDER BY id DESC LIMIT 1
+                """,
+                (str(chat_id), str(reply_message_id), ws_id),
+            )
+            tx_row = cursor.fetchone()
+            if tx_row:
+                return dict(tx_row)
+
+    # 3. Parse explicit transaction ID from bot payment card text
+    if reply_text:
+        import re as _re
+        patterns = (
+            r"(?:Payment Saved!|Transaction Details|Already Saved!|Editing Transaction|Delete Transaction|Cafeteria Order Tagged!)\s*#(\d+)",
+            r"ID:\s*#(\d+)",
+            r"Transaction\s*#(\d+)\s*Updated",
+            r"Payment\s*#(\d+)",
+        )
+        for pat in patterns:
+            m = _re.search(pat, reply_text, _re.IGNORECASE)
+            if m:
+                tx = get_transaction_by_id(int(m.group(1)), workspace_id=ws_id)
+                if tx:
+                    return tx
+
+    return None
+
+
+def save_pending_proof_upload(
+    token: str,
+    workspace_id: str,
+    user_id: int,
+    chat_id: int | str,
+    file_path: str,
+    file_id: str = "",
+    target_tx_id: Optional[int] = None,
+    action_kind: str = "unmatched",
+) -> None:
+    """Persists a staged proof image upload awaiting user selection or replacement confirmation."""
+    if not token or not workspace_id:
+        return
+    with LEDGER_LOCK:
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_proof_uploads (
+                    token, workspace_id, user_id, chat_id, target_tx_id, file_path, file_id, action_kind, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(token),
+                    str(workspace_id).strip(),
+                    int(user_id or 0),
+                    str(chat_id),
+                    int(target_tx_id) if target_tx_id is not None else None,
+                    str(file_path),
+                    str(file_id or ""),
+                    str(action_kind or "unmatched"),
+                    utc_now_iso(),
+                ),
+            )
+            conn.commit()
+
+
+def get_pending_proof_upload(token: str, workspace_id: str) -> Optional[dict]:
+    """Fetches a staged proof upload strictly scoped to workspace_id."""
+    if not token or not workspace_id:
+        return None
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM pending_proof_uploads WHERE token = ? AND workspace_id = ?",
+            (str(token), str(workspace_id).strip()),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def delete_pending_proof_upload(token: str, workspace_id: str) -> None:
+    """Deletes a staged proof upload entry strictly scoped to workspace_id."""
+    if not token or not workspace_id:
+        return
+    with LEDGER_LOCK:
+        with get_db_connection() as conn:
+            conn.execute(
+                "DELETE FROM pending_proof_uploads WHERE token = ? AND workspace_id = ?",
+                (str(token), str(workspace_id).strip()),
+            )
+            conn.commit()
+
+
+def get_transactions_with_local_proofs() -> list[dict]:
+    """Returns all active transactions that have a local proof_image_path."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, uid, workspace_id, proof_image_path, proof_file_id, proof_blob_name
+            FROM transactions
+            WHERE deleted_at IS NULL
+              AND proof_image_path IS NOT NULL
+              AND proof_image_path != ''
+            ORDER BY id ASC
+            """
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
 
 
 

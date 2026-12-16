@@ -63,6 +63,7 @@ else:
     DATA_DIR = Path(raw_data.strip()).resolve() if (raw_data and raw_data.strip()) else DEFAULT_PERSISTENT_DATA_DIR
 
 IMAGE_DIR = DATA_DIR / 'images'
+PROOF_DIR = Path(os.getenv('PROOF_DIR', str(DATA_DIR / 'proofs'))).resolve()
 LOG_DIR = Path(os.getenv('LOG_DIR', str(DATA_DIR / 'logs'))).resolve()
 DB_PATH = Path(os.getenv('DATABASE_PATH', str(DATA_DIR / 'database.sqlite3'))).resolve()
 DATABASE_PATH = DB_PATH
@@ -94,6 +95,10 @@ if IS_TEST_ENV:
         raise RuntimeError(f"Refusing to run tests with BACKUP_JSON_PATH pointing inside production data: {BACKUP_JSON_PATH}")
     if BACKUP_JSON_PATH == repo_internal_dir / "backup_transactions.json" or repo_internal_dir in BACKUP_JSON_PATH.parents:
         raise RuntimeError(f"Refusing to run tests with BACKUP_JSON_PATH pointing inside repo data: {BACKUP_JSON_PATH}")
+    if PROOF_DIR == production_dir / "proofs" or production_dir in PROOF_DIR.parents:
+        raise RuntimeError(f"Refusing to run tests with PROOF_DIR pointing inside production data: {PROOF_DIR}")
+    if PROOF_DIR == repo_internal_dir / "proofs" or repo_internal_dir in PROOF_DIR.parents:
+        raise RuntimeError(f"Refusing to run tests with PROOF_DIR pointing inside repo data: {PROOF_DIR}")
     if LOG_DIR == BASE_DIR / "logs" or production_dir in LOG_DIR.parents:
         raise RuntimeError(f"Refusing to run tests with LOG_DIR pointing inside production/global logs: {LOG_DIR}")
 
@@ -101,6 +106,7 @@ if IS_TEST_ENV:
 try:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    PROOF_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 except Exception as e:
     raise RuntimeError(f"Failed to create data/log directory: {e}") from e
@@ -286,15 +292,24 @@ GDRIVE_REFRESH_TOKEN = os.getenv('GDRIVE_REFRESH_TOKEN')
 GDRIVE_CLIENT_ID = os.getenv('GDRIVE_CLIENT_ID')
 GDRIVE_CLIENT_SECRET = os.getenv('GDRIVE_CLIENT_SECRET')
 
+# Azure Blob Storage Configuration (Daily DB Backup & Screenshot Proof Backup)
+AZURE_STORAGE_CONNECTION_STRING = os.getenv('AZURE_STORAGE_CONNECTION_STRING', '').strip()
+AZURE_BACKUP_CONTAINER = os.getenv('AZURE_BACKUP_CONTAINER', 'payment-backups').strip() or 'payment-backups'
+AZURE_PROOF_CONTAINER = os.getenv('AZURE_PROOF_CONTAINER', 'payment-proofs').strip() or 'payment-proofs'
+AZURE_BACKUP_TIME = os.getenv('AZURE_BACKUP_TIME', '02:00').strip() or '02:00'
+AZURE_BACKUP_RETENTION_COUNT = _get_int_env('AZURE_BACKUP_RETENTION_COUNT', 14)
+
 import re
 
 class SensitiveDataFilter(logging.Filter):
     """
-    Masks sensitive credentials (Telegram bot tokens, Google AIza keys)
+    Masks sensitive credentials (Telegram bot tokens, Google AIza keys, Azure keys)
     in log messages and formatting arguments across all handlers and loggers.
     """
     _TELEGRAM_TOKEN_RE = re.compile(r'\b\d{8,11}:AA[A-Za-z0-9_-]{33}\b')
     _AIZA_KEY_RE = re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b')
+    _AZURE_KEY_RE = re.compile(r'(AccountKey=)[^;\s"\']+', re.IGNORECASE)
+    _AZURE_SAS_RE = re.compile(r'(SharedAccessSignature=)[^;\s"\']+', re.IGNORECASE)
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
@@ -323,6 +338,8 @@ class SensitiveDataFilter(logging.Filter):
             return text
         text = cls._TELEGRAM_TOKEN_RE.sub('[REDACTED_TELEGRAM_TOKEN]', text)
         text = cls._AIZA_KEY_RE.sub('[REDACTED_API_KEY]', text)
+        text = cls._AZURE_KEY_RE.sub(r'\1[REDACTED_AZURE_KEY]', text)
+        text = cls._AZURE_SAS_RE.sub(r'\1[REDACTED_AZURE_SAS]', text)
         return text
 
 sensitive_filter = SensitiveDataFilter()

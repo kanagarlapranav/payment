@@ -26,6 +26,8 @@ data/archive
 *.sqlite3
 data/images/*
 !data/images/.gitkeep
+data/proofs/*
+!data/proofs/.gitkeep
 
 # Logs & Coverage
 logs/*.log

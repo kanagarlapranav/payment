@@ -79,6 +79,13 @@ GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-2.5-flash
 DEFAULT_TIMEZONE=Asia/Kolkata
 DAILY_DIGEST_TIME=22:00
+
+# Azure Blob Storage Daily DB & Proof Backups
+AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=your_storage_account_name;AccountKey=YOUR_AZURE_STORAGE_ACCOUNT_KEY_PLACEHOLDER;EndpointSuffix=core.windows.net
+AZURE_BACKUP_CONTAINER=payment-backups
+AZURE_PROOF_CONTAINER=payment-proofs
+AZURE_BACKUP_TIME=02:00
+AZURE_BACKUP_RETENTION_COUNT=14
 ```
 Protect file permissions:
 ```bash
@@ -101,6 +108,17 @@ If you have an existing `database.sqlite3` file:
 # Run from your local terminal:
 scp database.sqlite3 azureuser@<YOUR_VM_IP>:/var/lib/payment_tracker/data/database.sqlite3
 ```
+
+### Method C (Restore from Azure Blob Storage Backup — DB + Proof Screenshots)
+If recovering onto a fresh VM from your private Azure Blob Storage containers:
+1. Ensure `.env` has `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_BACKUP_CONTAINER=payment-backups`, and `AZURE_PROOF_CONTAINER=payment-proofs`.
+2. Activate the virtual environment and run:
+   ```bash
+   source venv/bin/activate
+   python restore.py --list
+   python restore.py
+   ```
+   This downloads and integrity-checks the latest `payment-YYYY-MM-DD-HHMM.db` backup into `DATABASE_PATH` and restores all proof screenshots into `PROOF_DIR` (default `DATA_DIR/proofs`).
 
 ---
 

@@ -28,6 +28,10 @@ class Transaction:
     balance_after: float = 0.0
     ocr_text: str = ""
     original_image_path: str = ""
+    proof_image_path: str = ""
+    proof_file_id: str = ""
+    proof_blob_name: str = ""
+    proof_uploaded_at: Optional[str] = None
     telegram_message_id: str = ""
     telegram_chat_id: str = ""
     telegram_user_id: Optional[int] = None

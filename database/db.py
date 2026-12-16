@@ -65,6 +65,10 @@ def setup_database():
                         balance_after REAL NOT NULL,
                         ocr_text TEXT,
                         original_image_path TEXT,
+                        proof_image_path TEXT DEFAULT '',
+                        proof_file_id TEXT DEFAULT '',
+                        proof_blob_name TEXT DEFAULT '',
+                        proof_uploaded_at TEXT DEFAULT NULL,
                         telegram_message_id TEXT,
                         telegram_chat_id TEXT,
                         uid TEXT UNIQUE,
@@ -94,6 +98,14 @@ def setup_database():
                     cursor.execute("ALTER TABLE transactions ADD COLUMN occurred_at TEXT")
                 if "telegram_user_id" not in columns:
                     cursor.execute("ALTER TABLE transactions ADD COLUMN telegram_user_id INTEGER")
+                if "proof_image_path" not in columns:
+                    cursor.execute("ALTER TABLE transactions ADD COLUMN proof_image_path TEXT DEFAULT ''")
+                if "proof_file_id" not in columns:
+                    cursor.execute("ALTER TABLE transactions ADD COLUMN proof_file_id TEXT DEFAULT ''")
+                if "proof_blob_name" not in columns:
+                    cursor.execute("ALTER TABLE transactions ADD COLUMN proof_blob_name TEXT DEFAULT ''")
+                if "proof_uploaded_at" not in columns:
+                    cursor.execute("ALTER TABLE transactions ADD COLUMN proof_uploaded_at TEXT DEFAULT NULL")
 
                 # Multi-Tenant Workspaces Table
                 cursor.execute('''
@@ -376,6 +388,36 @@ def setup_database():
                     )
                 ''')
 
+                # Payment Messages table (maps sent bot payment/detail messages to transaction IDs for reply-based proof attachment)
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS payment_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        workspace_id TEXT NOT NULL,
+                        chat_id TEXT NOT NULL,
+                        message_id TEXT NOT NULL,
+                        transaction_id INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(chat_id, message_id)
+                    )
+                ''')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_payment_messages_tx ON payment_messages(transaction_id, workspace_id)')
+
+                # Pending Proof Uploads table (persists staged replacement or unmatched proof images across restarts)
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS pending_proof_uploads (
+                        token TEXT PRIMARY KEY,
+                        workspace_id TEXT NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        chat_id TEXT NOT NULL,
+                        target_tx_id INTEGER DEFAULT NULL,
+                        file_path TEXT NOT NULL,
+                        file_id TEXT DEFAULT '',
+                        action_kind TEXT NOT NULL DEFAULT 'unmatched',
+                        created_at TEXT NOT NULL
+                    )
+                ''')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_pending_proof_ws ON pending_proof_uploads(workspace_id, created_at)')
+
                 # Create indexes
                 cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_uid ON transactions(uid)')
                 # Drop legacy single-tenant unique reference index and enforce workspace-scoped uniqueness
@@ -621,6 +663,21 @@ def setup_database():
                     cursor.execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('schema_version', '5', ?)", (now_utc,))
                     logger.info("Executed schema migration v5: added workspace/member status and access_requests workspace_id.")
 
+                # Idempotent Schema Migration v6: Proof screenshot columns & reply/staging tables
+                if current_schema_ver < 6:
+                    cursor.execute("PRAGMA table_info(transactions)")
+                    v6_cols = [c['name'] for c in cursor.fetchall()]
+                    if "proof_image_path" not in v6_cols:
+                        cursor.execute("ALTER TABLE transactions ADD COLUMN proof_image_path TEXT DEFAULT ''")
+                    if "proof_file_id" not in v6_cols:
+                        cursor.execute("ALTER TABLE transactions ADD COLUMN proof_file_id TEXT DEFAULT ''")
+                    if "proof_blob_name" not in v6_cols:
+                        cursor.execute("ALTER TABLE transactions ADD COLUMN proof_blob_name TEXT DEFAULT ''")
+                    if "proof_uploaded_at" not in v6_cols:
+                        cursor.execute("ALTER TABLE transactions ADD COLUMN proof_uploaded_at TEXT DEFAULT NULL")
+                    cursor.execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('schema_version', '6', ?)", (now_utc,))
+                    logger.info("Executed schema migration v6: added screenshot proof columns and message tracking tables.")
+
                 # Ensure permanent database_id exists
                 cursor.execute("SELECT value FROM settings WHERE key = 'database_id'")
                 db_id_row = cursor.fetchone()
@@ -638,8 +695,9 @@ def setup_database():
                 cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('last_local_backup_at', '', now_utc))
                 cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('last_telegram_backup_at', '', now_utc))
                 cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('last_drive_backup_at', '', now_utc))
+                cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('last_azure_backup_at', '', now_utc))
                 cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('database_initialized', '0', now_utc))
-                cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('schema_version', '5', now_utc))
+                cursor.execute('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)', ('schema_version', '6', now_utc))
 
                 # Audit and warn on orphaned legacy transactions without re-homing (Fix 3)
                 cursor.execute("SELECT COUNT(*) FROM transactions WHERE workspace_id IS NULL OR workspace_id = ''")

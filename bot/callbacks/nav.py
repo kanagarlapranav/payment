@@ -38,6 +38,7 @@ from database.queries import (
     get_top_payees,
     get_transactions_by_date,
     get_monthly_summary,
+    has_transaction_proof,
 )
 from services.balance_service import (
     get_overall_summary,
@@ -111,8 +112,9 @@ async def nav_today(query, context, parts, ws_id, ws_ctx, update=None):
         for idx, t in enumerate(txs, 1):
             badge = "🟢" if t['transaction_type'] == 'RECEIVED' else "🔴"
             arrow = "+" if t['transaction_type'] == 'RECEIVED' else "-"
+            proof_badge = " 📎" if has_transaction_proof(t) else ""
             lines.append(
-                f"<b>{idx}.</b> {badge} <b>{arrow}{format_currency(t['amount'])}</b> — {html.escape(t.get('person_name') or 'Unknown')}\n"
+                f"<b>{idx}.</b> {badge} <b>{arrow}{format_currency(t['amount'])}</b> — {html.escape(t.get('person_name') or 'Unknown')}{proof_badge}\n"
                 f"   🏷 {html.escape(t.get('category') or 'General')} | 💼 Bal: <code>{format_currency(t.get('balance_after', 0))}</code>\n"
             )
     lines.append("━━━━━━━━━━━━━━")
@@ -274,8 +276,8 @@ async def nav_settings(query, context, parts, ws_id, ws_ctx, update=None):
         "• <b>Currency:</b> INR (₹, Indian number formatting)\n"
         "• <b>Timezone:</b> Asia/Kolkata (IST)\n"
         "• <b>Daily Closing Digest:</b> 10:00 PM IST\n"
-        "• <b>Cloud Backup:</b> Dual Telegram & Drive\n"
-        "• <b>Privacy:</b> Images deleted upon scanning\n"
+        "• <b>Cloud Backup:</b> Telegram, Azure Blob & Drive\n"
+        "• <b>Proof Storage:</b> Saved locally & backed up to Azure\n"
         "━━━━━━━━━━━━━━━━━━━━"
     )
     await query.edit_message_text(text, reply_markup=get_more_menu_keyboard(), parse_mode='HTML')

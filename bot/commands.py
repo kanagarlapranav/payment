@@ -6,7 +6,9 @@ from config import TELEGRAM_USER_ID, TELEGRAM_GROUP_ID, DATA_DIR, DAILY_DIGEST_T
 from database.queries import (
     get_balance_setting, get_recent_transactions, update_balance_setting,
     get_transaction_by_id, update_transaction, delete_transaction,
-    search_transactions, get_monthly_summary, get_all_transactions_asc
+    search_transactions, get_monthly_summary, get_all_transactions_asc,
+    has_transaction_proof, record_payment_message, resolve_transaction_from_reply,
+    get_transaction_author_id, can_user_modify_transaction, get_user_recent_transactions,
 )
 from services.balance_service import get_today_summary, get_overall_summary, recalculate_all_balances
 from services.export_service import generate_excel_report
@@ -134,9 +136,10 @@ def render_history_page(page: int = 1, filter_type: str = "ALL", page_size: int 
         cat = t.get('category') or 'General'
         date_val = t.get('transaction_date') or 'Today'
         bal = format_currency(t.get('balance_after', 0))
-        
+        proof_badge = " 📎" if has_transaction_proof(t) else ""
+
         lines.append(
-            f"<b>{idx}.</b> {badge} <b>{arrow}{amt}</b> — {html.escape(person)}\n"
+            f"<b>{idx}.</b> {badge} <b>{arrow}{amt}</b> — {html.escape(person)}{proof_badge}\n"
             f"   🏷 {html.escape(cat)} | 📅 {date_val}\n"
             f"   💼 Bal: <code>{bal}</code>\n"
         )
@@ -174,7 +177,9 @@ def render_transaction_detail(tx_id: int, workspace_id: str = None, role: str = 
     bb = format_currency(tx.get('balance_before', 0))
     ba = format_currency(tx.get('balance_after', 0))
     uid_val = str(tx.get('uid') or 'N/A')
-    
+    has_proof = has_transaction_proof(tx)
+    proof_status = "✅ Attached" if has_proof else "None"
+
     text = (
         f"📄 <b>Transaction Details #{tx['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -186,29 +191,32 @@ def render_transaction_detail(tx_id: int, workspace_id: str = None, role: str = 
         f"• <b>Payment App:</b> {html.escape(app_val)}\n"
         f"• <b>Bank / Account:</b> {html.escape(bank_val)}\n"
         f"• <b>Reference / UTR:</b> <code>{html.escape(ref_val)}</code>\n"
+        f"• <b>Proof Screenshot:</b> {proof_status}\n"
         "────────────────────\n"
         f"• <b>Balance Before:</b> {bb}\n"
         f"• <b>Balance After:</b> <b>{ba}</b>\n"
         f"• <b>UID:</b> <code>{html.escape(uid_val[:16])}...</code>\n"
         "━━━━━━━━━━━━━━━━━━━━"
     )
-    return text, get_transaction_detail_keyboard(tx_id, role=role)
+    return text, get_transaction_detail_keyboard(tx_id, role=role, has_proof=has_proof)
 
 def render_backup_status_text() -> str:
     """Renders the cloud & local backup status overview."""
     from database.db import get_db_connection
+    from services.azure_backup_service import is_azure_configured
     with get_db_connection() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT key, value FROM settings WHERE key IN ('backup_revision', 'last_local_backup_at', 'last_telegram_backup_at', 'last_gdrive_backup_at', 'is_dirty', 'current_balance')")
+        cur.execute("SELECT key, value FROM settings WHERE key IN ('backup_revision', 'last_local_backup_at', 'last_telegram_backup_at', 'last_gdrive_backup_at', 'last_azure_backup_at', 'is_dirty', 'current_balance')")
         s = {r['key']: r['value'] for r in cur.fetchall()}
-        
+
     rev = s.get('backup_revision', '1')
     local_at = s.get('last_local_backup_at') or 'Never'
     tg_at = s.get('last_telegram_backup_at') or 'Never'
     drive_at = s.get('last_gdrive_backup_at') or 'Never (Optional)'
+    azure_at = s.get('last_azure_backup_at') or ('Never (Scheduled Daily)' if is_azure_configured() else 'Not configured')
     is_dirty = s.get('is_dirty', '0') == '1'
     dirty_badge = "⚠️ Unsaved changes pending backup" if is_dirty else "✅ Up-to-date (Clean)"
-    
+
     text = (
         "☁️ <b>Backup & Disaster Recovery Status</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -217,9 +225,10 @@ def render_backup_status_text() -> str:
         f"• <b>Status:</b> {dirty_badge}\n\n"
         f"💾 <b>Last Local Backup:</b>\n   <code>{local_at}</code>\n"
         f"✈️ <b>Last Telegram Backup:</b>\n   <code>{tg_at}</code>\n"
+        f"🟦 <b>Last Azure Blob Backup:</b>\n   <code>{azure_at}</code>\n"
         f"📁 <b>Last Google Drive Backup:</b>\n   <code>{drive_at}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "<i>Automatic backups run on every transaction and before server shutdown.</i>"
+        "<i>Automatic backups run on every transaction, daily to Azure Blob Storage, and before server shutdown.</i>"
     )
     return text
 
@@ -408,6 +417,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /date &lt;date&gt; — View transactions on a specific date\n"
         "• /history — Clean sequential transaction list\n"
         "• /last5 (or /recent) — View latest 5 transactions\n"
+        "• /details [id] — View detailed statement entries & proof\n"
+        "• /proof &lt;id&gt; — Fetch payment proof screenshot\n"
+        "• /attach [id] — Attach a proof screenshot to an existing payment\n"
         "• /search &lt;query&gt; — Search by person name, bank, or UTR\n"
         "• /amount &lt;number&gt; — Search by exact amount\n"
         "• /dashboard — View interactive dark-mode charts & live web analytics\n"
@@ -888,7 +900,7 @@ async def last5_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=markup, parse_mode='HTML')
 
 async def details_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Displays transactions WITH IDs and full technical details on demand."""
+    """Displays transactions WITH IDs and full technical details (and proof image when an ID is specified)."""
     if not await require_authorized(update): return
     from bot.auth import get_workspace_context
     ctx = get_workspace_context(update)
@@ -898,9 +910,38 @@ async def details_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not feature_allowed(ws_id, caller_id, "details"):
         await update.message.reply_text("⛔ <b>Access Denied:</b> Transaction details feature is restricted for your role in this workspace.", parse_mode='HTML')
         return
-    
+
     view_user_id = get_effective_view_user_id(ctx, caller_id)
     from bot.keyboards import get_standard_nav_keyboard
+
+    # Single-transaction detail view: /details <id>
+    if context.args:
+        raw_arg = str(context.args[0]).replace('#', '').strip()
+        if raw_arg.isdigit():
+            tx_id = int(raw_arg)
+            tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
+            if not tx:
+                await update.message.reply_text(
+                    f"❌ <b>Transaction #{tx_id} not found or deleted.</b>",
+                    reply_markup=get_standard_nav_keyboard(),
+                    parse_mode='HTML',
+                )
+                return
+            if view_user_id is not None:
+                author_id = get_transaction_author_id(tx_id)
+                if author_id != view_user_id and tx.get('telegram_user_id') != view_user_id:
+                    await update.message.reply_text("⛔ <b>Access Denied:</b> You can only view your own transactions here.", parse_mode='HTML')
+                    return
+            role = ctx.role if ctx else 'viewer'
+            detail_text, detail_markup = render_transaction_detail(tx_id, workspace_id=ws_id, role=role)
+            sent = await update.message.reply_text(detail_text, reply_markup=detail_markup, parse_mode='HTML')
+            if sent and getattr(sent, 'message_id', None) and update.effective_chat:
+                record_payment_message(ws_id, update.effective_chat.id, sent.message_id, tx_id)
+            if has_transaction_proof(tx):
+                from services.proof_service import send_transaction_proof
+                await send_transaction_proof(context.bot, update.effective_chat.id, tx)
+            return
+
     transactions = get_all_transactions_asc(workspace_id=ws_id, user_id=view_user_id)
     if not transactions:
         await update.message.reply_text(
@@ -909,7 +950,7 @@ async def details_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode='HTML'
         )
         return
-        
+
     text = "🔍 <b>Detailed Transactions (With IDs)</b>\n\n"
     for t in transactions:
         date_str = html.escape(format_display_date(t['transaction_date']))
@@ -918,7 +959,8 @@ async def details_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ref = html.escape(t['reference_number'] or "N/A")
         bank = html.escape(t['bank_name'] or "N/A")
         type_badge = "🔴 SENT" if t['transaction_type'] == 'SENT' else "🟢 RECEIVED"
-        
+        proof_line = f"📎 Proof: Attached (<code>/proof {t['id']}</code>)\n" if has_transaction_proof(t) else ""
+
         text += (
             f"🆔 <b>ID: #{t['id']}</b> | {type_badge}\n"
             f"Date: {date_str}{time_str}\n"
@@ -926,7 +968,8 @@ async def details_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"💵 Amount: {html.escape(format_currency(t['amount']))}\n"
             f"🏦 Bank: {bank}\n"
             f"🔢 Ref/UTR: <code>{ref}</code>\n"
-            f"💰 Balance: {html.escape(format_currency(t['balance_after']))}\n\n"
+            f"💰 Balance: {html.escape(format_currency(t['balance_after']))}\n"
+            f"{proof_line}\n"
         )
     
     # Split message if too long for Telegram (4096 char limit)
@@ -1002,8 +1045,9 @@ async def date_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         time_str = f" | ⏰ {html.escape(t['transaction_time'])}" if t['transaction_time'] and t['transaction_time'] != 'N/A' else ""
         person = html.escape(t['person_name'] or "Unknown")
         type_badge = "🔴 SENT" if t['transaction_type'] == 'SENT' else "🟢 RECEIVED"
+        proof_tag = f" | 📎 <code>/proof {t['id']}</code>" if has_transaction_proof(t) else ""
         text += (
-            f"• {t['transaction_type']}{time_str}\n"
+            f"• <b>#{t['id']}</b> {t['transaction_type']}{time_str}{proof_tag}\n"
             f"👤 {person}\n"
             f"💵 {html.escape(format_currency(t['amount']))}\n"
             f"Balance: {html.escape(format_currency(t['balance_after']))}\n\n"
@@ -1061,8 +1105,9 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         time_str = f" | ⏰ {html.escape(t['transaction_time'])}" if t['transaction_time'] and t['transaction_time'] != 'Unknown Time' else ""
         person = html.escape(t['person_name'] or "Unknown")
         type_badge = "🔴 SENT" if t['transaction_type'] == 'SENT' else "🟢 RECEIVED"
+        proof_tag = f" | 📎 <code>/proof {t['id']}</code>" if has_transaction_proof(t) else ""
         text += (
-            f"• <b>{date_str}</b>{time_str} | {type_badge}\n"
+            f"• <b>#{t['id']}</b> <b>{date_str}</b>{time_str} | {type_badge}{proof_tag}\n"
             f"👤 {person}\n"
             f"💵 {html.escape(format_currency(t['amount']))}\n"
             f"Balance: {html.escape(format_currency(t['balance_after']))}\n\n"
@@ -1120,8 +1165,9 @@ async def amount_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         time_str = f" | ⏰ {html.escape(t['transaction_time'])}" if t['transaction_time'] and t['transaction_time'] != 'Unknown Time' else ""
         person = html.escape(t['person_name'] or "Unknown")
         type_badge = "🔴 SENT" if t['transaction_type'] == 'SENT' else "🟢 RECEIVED"
+        proof_tag = f" | 📎 <code>/proof {t['id']}</code>" if has_transaction_proof(t) else ""
         text += (
-            f"• <b>{date_str}</b>{time_str} | {type_badge}\n"
+            f"• <b>#{t['id']}</b> <b>{date_str}</b>{time_str} | {type_badge}{proof_tag}\n"
             f"👤 {person}\n"
             f"💵 {html.escape(format_currency(t['amount']))}\n"
             f"Balance: {html.escape(format_currency(t['balance_after']))}\n\n"
@@ -3743,6 +3789,183 @@ async def audit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"{result} <b>{act}</b> by <code>{actor}</code> on <i>{res}</i>\n   🕒 {created}")
 
     await update.message.reply_text("\n\n".join(lines), parse_mode='HTML')
+
+
+async def proof_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Fetches and sends the saved screenshot proof for a payment (/proof <id> or reply to a payment)."""
+    if not await require_authorized(update):
+        return
+    from bot.auth import get_workspace_context
+    from bot.feature_registry import feature_allowed
+    from services.proof_service import send_transaction_proof
+
+    ctx = get_workspace_context(update)
+    ws_id = ctx.workspace_id if ctx else None
+    caller_id = update.effective_user.id if update.effective_user else None
+    if not ws_id:
+        await update.effective_message.reply_text("I couldn't determine which ledger to read. Try /workspaces.")
+        return
+    if not feature_allowed(ws_id, caller_id, "details"):
+        await update.effective_message.reply_text(
+            "⛔ <b>Access Denied:</b> Transaction details feature is restricted for your role in this workspace.",
+            parse_mode='HTML',
+        )
+        return
+
+    view_user_id = get_effective_view_user_id(ctx, caller_id)
+    tx = None
+
+    if context.args:
+        raw_arg = str(context.args[0]).replace('#', '').strip()
+        if not raw_arg.isdigit():
+            await update.effective_message.reply_text(
+                "❌ Invalid payment ID. Usage: <code>/proof 42</code>",
+                parse_mode='HTML',
+            )
+            return
+        tx = get_transaction_by_id(int(raw_arg), workspace_id=ws_id)
+    elif update.message and getattr(update.message, 'reply_to_message', None):
+        reply_msg = update.message.reply_to_message
+        if isinstance(getattr(reply_msg, 'message_id', None), int):
+            reply_txt = getattr(reply_msg, 'text', '') or getattr(reply_msg, 'caption', '') or ''
+            tx = resolve_transaction_from_reply(
+                update.effective_chat.id, reply_msg.message_id, ws_id, reply_text=reply_txt
+            )
+
+    if not tx:
+        if not context.args:
+            recent = get_recent_transactions(limit=10, workspace_id=ws_id, user_id=view_user_id)
+            with_proof = [t for t in recent if has_transaction_proof(t)][:5]
+            if not with_proof:
+                await update.effective_message.reply_text(
+                    "🖼️ <b>Payment Proofs</b>\n\n"
+                    "No recent payments have a proof screenshot attached yet.\n"
+                    "Send a receipt screenshot or use <code>/attach &lt;id&gt;</code> to attach one.",
+                    parse_mode='HTML',
+                )
+                return
+            lines = ["🖼️ <b>Recent Payments With Proof</b>\n"]
+            kb_rows = []
+            for t in with_proof:
+                person = html.escape(str(t.get('person_name') or 'Unknown'))
+                amt = html.escape(format_currency(t.get('amount', 0)))
+                lines.append(f"• <b>#{t['id']}</b> — {amt} ({person}) 📎")
+                kb_rows.append([
+                    InlineKeyboardButton(
+                        f"🖼️ View Proof #{t['id']} ({amt})",
+                        callback_data=f"tx_proof:{t['id']}"
+                    )
+                ])
+            lines.append("\n<i>Tap a button below or run <code>/proof &lt;id&gt;</code>:</i>")
+            await update.effective_message.reply_text(
+                "\n".join(lines),
+                reply_markup=InlineKeyboardMarkup(kb_rows),
+                parse_mode='HTML',
+            )
+            return
+        await update.effective_message.reply_text("❌ Transaction not found in this workspace.")
+        return
+
+    if view_user_id is not None:
+        author_id = get_transaction_author_id(tx['id'])
+        if author_id != view_user_id and tx.get('telegram_user_id') != view_user_id:
+            await update.effective_message.reply_text(
+                "⛔ <b>Access Denied:</b> You can only view proofs for your own transactions here.",
+                parse_mode='HTML',
+            )
+            return
+
+    if not has_transaction_proof(tx):
+        await update.effective_message.reply_text(
+            f"ℹ️ Payment <b>#{tx['id']}</b> does not have a proof screenshot attached yet.\n"
+            f"Reply to that payment message with a screenshot or run <code>/attach {tx['id']}</code>.",
+            parse_mode='HTML',
+        )
+        return
+
+    sent = await send_transaction_proof(context.bot, update.effective_chat.id, tx)
+    if not sent:
+        await update.effective_message.reply_text(
+            f"⚠️ Payment <b>#{tx['id']}</b> has a proof record, but the image file could not be retrieved right now.",
+            parse_mode='HTML',
+        )
+
+
+async def attach_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Selects an existing payment to attach a screenshot proof to (/attach [id])."""
+    if not await require_admin(update, silent=True):
+        if not await require_member(update):
+            return
+    from bot.auth import get_workspace_context
+    from bot.feature_registry import feature_allowed
+    from bot.keyboards import get_transaction_selection_keyboard
+
+    ctx = get_workspace_context(update)
+    ws_id = ctx.workspace_id if ctx else None
+    user_id = ctx.user_id if ctx else None
+    role = ctx.role if ctx else 'member'
+    if not ws_id:
+        await update.effective_message.reply_text("I couldn't determine which ledger to update. Try /workspaces.")
+        return
+    if not feature_allowed(ws_id, user_id, "edit_own"):
+        await update.effective_message.reply_text(
+            "⛔ <b>Access Denied:</b> Attaching proofs is restricted for your role in this workspace.",
+            parse_mode='HTML',
+        )
+        return
+
+    if not context.args:
+        if role in ('owner', 'admin'):
+            transactions = get_recent_transactions(limit=8, workspace_id=ws_id)
+        else:
+            transactions = get_user_recent_transactions(user_id=user_id, workspace_id=ws_id, limit=8)
+        if not transactions:
+            await update.effective_message.reply_text("No recent payments found in this workspace to attach a proof to.")
+            return
+        # Prioritize payments without proof first while preserving recency
+        no_proof = [t for t in transactions if not has_transaction_proof(t)]
+        with_proof = [t for t in transactions if has_transaction_proof(t)]
+        ordered = (no_proof + with_proof)[:6]
+        await update.effective_message.reply_text(
+            "📎 <b>Attach Screenshot Proof</b>\n\n"
+            "Select the payment you want to attach a screenshot to (or reply directly to a payment message with your screenshot):",
+            reply_markup=get_transaction_selection_keyboard(ordered, 'attach_tx'),
+            parse_mode='HTML',
+        )
+        return
+
+    raw_arg = str(context.args[0]).replace('#', '').strip()
+    if not raw_arg.isdigit():
+        await update.effective_message.reply_text(
+            "❌ Invalid payment ID. Usage: <code>/attach 42</code>",
+            parse_mode='HTML',
+        )
+        return
+    tx_id = int(raw_arg)
+    tx = get_transaction_by_id(tx_id, workspace_id=ws_id)
+    if not tx:
+        await update.effective_message.reply_text(f"❌ Payment #{tx_id} not found in this workspace.")
+        return
+    if not can_user_modify_transaction(tx_id, user_id=user_id, user_role=role, workspace_id=ws_id):
+        await update.effective_message.reply_text(
+            "⛔ <b>Permission Denied:</b> You can only attach proofs to payments that you recorded.",
+            parse_mode='HTML',
+        )
+        return
+
+    context.user_data['action'] = 'waiting_attach_proof'
+    context.user_data['attach_tx_id'] = tx_id
+    context.user_data['attach_ws_id'] = ws_id
+    replace_note = "\n⚠️ <i>This payment already has a proof — you'll be asked before replacing it.</i>" if has_transaction_proof(tx) else ""
+    cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="attach_tx_cancel")]])
+    await update.effective_message.reply_text(
+        f"📎 <b>Ready for Proof — Payment #{tx_id}</b>\n"
+        f"💸 <b>{html.escape(format_currency(tx['amount']))}</b> — {html.escape(str(tx.get('person_name') or 'Unknown'))}\n\n"
+        f"Send the payment screenshot image now.{replace_note}",
+        reply_markup=cancel_kb,
+        parse_mode='HTML',
+    )
+
 
 
 

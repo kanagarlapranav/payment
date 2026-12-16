@@ -23,7 +23,7 @@ from bot.commands import (
     cafestats_command, cafeedit_command, addmenu_command, delmenu_command, restore_command, undo_command,
     geministatus_command, setmodel_command, backup_command, workspace_command, members_command, setrole_command,
     permissions_command, invite_member_command, join_command, audit_command, addmember_command, removemember_command,
-    admin_command, demote_command, settings_command
+    admin_command, demote_command, settings_command, proof_command, attach_command
 )
 from bot.handlers import handle_image, handle_callback_query, handle_text, handle_document, handle_chat_migration, handle_new_chat_members
 from services.scheduler_service import register_scheduler_jobs
@@ -219,6 +219,8 @@ def build_application():
     app.add_handler(CommandHandler("recent", last5_command))
     app.add_handler(CommandHandler("details", details_command))
     app.add_handler(CommandHandler("ids", details_command))
+    app.add_handler(CommandHandler(["proof", "viewproof"], proof_command))
+    app.add_handler(CommandHandler(["attach", "attachproof"], attach_command))
     app.add_handler(CommandHandler("date", date_command))
     app.add_handler(CommandHandler("search", search_command))
     app.add_handler(CommandHandler("find", search_command))

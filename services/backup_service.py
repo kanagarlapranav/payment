@@ -794,8 +794,9 @@ def import_database_from_json(input_path: Path = None, data_dict: dict = None, a
                                     upi_id, phone_number, transaction_date, transaction_time, reference_number,
                                     transaction_id, payment_app, bank_name, bank_account, payment_status,
                                     category, balance_before, balance_after, ocr_text, original_image_path,
+                                    proof_image_path, proof_file_id, proof_blob_name, proof_uploaded_at,
                                     telegram_message_id, telegram_chat_id, telegram_user_id, uid, workspace_id, occurred_at, deleted_at, created_at, updated_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ''', (
                                 tt_val, amt_val, p_name, s_name, r_name,
                                 tx.get('upi_id', ''), tx.get('phone_number', ''), tx.get('transaction_date'),
@@ -803,6 +804,8 @@ def import_database_from_json(input_path: Path = None, data_dict: dict = None, a
                                 tx.get('payment_app', ''), tx.get('bank_name', ''), tx.get('bank_account', ''),
                                 tx.get('payment_status', 'SUCCESS'), cat_val, bal_before, bal_after,
                                 tx.get('ocr_text', ''), tx.get('original_image_path', ''),
+                                tx.get('proof_image_path', ''), tx.get('proof_file_id', ''),
+                                tx.get('proof_blob_name', ''), tx.get('proof_uploaded_at'),
                                 str(tx.get('telegram_message_id', '')), str(tx.get('telegram_chat_id', '')),
                                 tx.get('telegram_user_id'),
                                 tx_uid, row_ws, occurred_at, tx.get('deleted_at'), created_at, incoming_updated
@@ -855,7 +858,9 @@ def import_database_from_json(input_path: Path = None, data_dict: dict = None, a
                                         transaction_time = ?, reference_number = ?, transaction_id = ?,
                                         payment_app = ?, bank_name = ?, bank_account = ?, payment_status = ?,
                                         category = ?, balance_before = ?, balance_after = ?, ocr_text = ?,
-                                        original_image_path = ?, telegram_message_id = ?, telegram_chat_id = ?,
+                                        original_image_path = ?, proof_image_path = ?, proof_file_id = ?,
+                                        proof_blob_name = ?, proof_uploaded_at = ?,
+                                        telegram_message_id = ?, telegram_chat_id = ?,
                                         telegram_user_id = ?, occurred_at = ?, deleted_at = ?, updated_at = ?, workspace_id = ?
                                     WHERE id = ?
                                 ''', (
@@ -865,6 +870,8 @@ def import_database_from_json(input_path: Path = None, data_dict: dict = None, a
                                     tx.get('payment_app', ''), tx.get('bank_name', ''), tx.get('bank_account', ''),
                                     tx.get('payment_status', 'SUCCESS'), cat_val, bal_before, bal_after,
                                     tx.get('ocr_text', ''), tx.get('original_image_path', ''),
+                                    tx.get('proof_image_path', ''), tx.get('proof_file_id', ''),
+                                    tx.get('proof_blob_name', ''), tx.get('proof_uploaded_at'),
                                     str(tx.get('telegram_message_id', '')), str(tx.get('telegram_chat_id', '')),
                                     tx.get('telegram_user_id'),
                                     occurred_at, tx.get('deleted_at'), incoming_updated, row_ws, db_id
