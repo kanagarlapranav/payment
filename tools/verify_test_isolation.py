@@ -93,13 +93,16 @@ def main():
     test_env["DATA_DIR"] = str(temp_data_dir)
     test_env["DATABASE_PATH"] = str(temp_db_path)
     test_env["BACKUP_JSON_PATH"] = str(temp_backup_path)
+    test_env["PROOF_DIR"] = str(temp_data_dir / "proofs")
     test_env["LOG_DIR"] = str(temp_log_dir)
     test_env["TELEGRAM_USER_ID"] = "123456789"
 
     # Scrub external API keys/tokens to prevent accidental network hits
     for secret_var in [
         "TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "GEMINI_API_KEYS",
-        "GDRIVE_SERVICE_ACCOUNT_JSON", "GDRIVE_BACKUP_FOLDER_ID", "DASHBOARD_TOKEN"
+        "GDRIVE_SERVICE_ACCOUNT_JSON", "GDRIVE_BACKUP_FOLDER_ID", "GDRIVE_FOLDER_ID",
+        "GDRIVE_CLIENT_ID", "GDRIVE_CLIENT_SECRET", "GDRIVE_REFRESH_TOKEN",
+        "AZURE_STORAGE_CONNECTION_STRING", "DASHBOARD_TOKEN"
     ]:
         test_env.pop(secret_var, None)
 

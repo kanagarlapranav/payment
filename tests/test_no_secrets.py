@@ -13,6 +13,8 @@ class TestNoSecrets(unittest.TestCase):
 
     TELEGRAM_TOKEN_REGEX = re.compile(r'\b\d{8,11}:[A-Za-z0-9_-]{35}\b')
     AIZA_KEY_REGEX = re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b')
+    GDRIVE_SECRET_REGEX = re.compile(r'\bGOCSPX-[A-Za-z0-9_-]{15,}\b')
+    GDRIVE_REFRESH_REGEX = re.compile(r'\b1//[A-Za-z0-9_-]{20,}\b')
     AZURE_KEY_REGEX = re.compile(r'AccountKey=([A-Za-z0-9+/]{40,}={0,2})', re.IGNORECASE)
     PRIVATE_KEY_REGEX = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----', re.IGNORECASE)
 
@@ -68,6 +70,17 @@ class TestNoSecrets(unittest.TestCase):
                 key = match.group(0)
                 if key not in self.ALLOWED_TEST_TOKENS:
                     violations.append(f"{rel_path}: Leaked AIza key pattern found ({key[:6]}...)")
+
+            # Check for Google OAuth client secrets & refresh tokens (excluding fake/placeholder values)
+            for match in self.GDRIVE_SECRET_REGEX.finditer(content):
+                sec = match.group(0)
+                if "placeholder" not in sec.lower() and "fake" not in sec.lower():
+                    violations.append(f"{rel_path}: Leaked Google OAuth client secret pattern found")
+
+            for match in self.GDRIVE_REFRESH_REGEX.finditer(content):
+                tok = match.group(0)
+                if "placeholder" not in tok.lower() and "fake" not in tok.lower():
+                    violations.append(f"{rel_path}: Leaked Google OAuth refresh token pattern found")
 
             # Check for Azure Storage AccountKey strings (excluding explicit placeholders)
             for match in self.AZURE_KEY_REGEX.finditer(content):

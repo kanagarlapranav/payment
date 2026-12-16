@@ -603,23 +603,30 @@ def restore_database_from_azure(
         blob_name = available[0]["name"]
 
     if dest_db.exists() and not force:
+        existing_conn = None
         try:
-            with sqlite3.connect(str(dest_db), timeout=5.0) as existing_conn:
-                cnt = existing_conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
-                if cnt > 0:
-                    return {
-                        "success": False,
-                        "error": (
-                            f"Target database {dest_db} already contains {cnt} transaction(s). "
-                            "Re-run with --force (or force=True) to overwrite (a .pre-restore copy will be saved)."
-                        ),
-                    }
+            existing_conn = sqlite3.connect(str(dest_db), timeout=5.0)
+            cnt = existing_conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            if cnt > 0:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Target database {dest_db} already contains {cnt} transaction(s). "
+                        "Re-run with --force (or force=True) to overwrite (a .pre-restore copy will be saved)."
+                    ),
+                }
         except Exception:
             if not force:
                 return {
                     "success": False,
                     "error": f"Target database {dest_db} already exists. Re-run with --force to replace it.",
                 }
+        finally:
+            if existing_conn is not None:
+                try:
+                    existing_conn.close()
+                except Exception:
+                    pass
 
     dest_db.parent.mkdir(parents=True, exist_ok=True)
     tmp_dl = dest_db.with_name(f"{dest_db.name}.restore_tmp.{uuid.uuid4().hex[:8]}")

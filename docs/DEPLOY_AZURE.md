@@ -80,12 +80,19 @@ GEMINI_MODEL=gemini-2.5-flash
 DEFAULT_TIMEZONE=Asia/Kolkata
 DAILY_DIGEST_TIME=22:00
 
-# Azure Blob Storage Daily DB & Proof Backups
-AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=your_storage_account_name;AccountKey=YOUR_AZURE_STORAGE_ACCOUNT_KEY_PLACEHOLDER;EndpointSuffix=core.windows.net
-AZURE_BACKUP_CONTAINER=payment-backups
-AZURE_PROOF_CONTAINER=payment-proofs
-AZURE_BACKUP_TIME=02:00
-AZURE_BACKUP_RETENTION_COUNT=14
+# Google Drive Daily DB & Proof Backups (Primary Free Backup — 02:00 IST)
+GDRIVE_FOLDER_ID=
+GDRIVE_BACKUP_ROOT_FOLDER=PaymentTrackerBackup
+GDRIVE_BACKUP_SUBFOLDER=database
+GDRIVE_PROOF_SUBFOLDER=proofs
+GDRIVE_BACKUP_TIME=02:00
+GDRIVE_BACKUP_RETENTION_COUNT=14
+GDRIVE_CLIENT_ID=fake-client-id.apps.googleusercontent.com
+GDRIVE_CLIENT_SECRET=GOCSPX-fakeClientSecretPlaceholder
+GDRIVE_REFRESH_TOKEN=1//fakeRefreshTokenPlaceholder12345
+
+# Optional Azure Blob Storage (Leave Empty When Using Google Drive)
+AZURE_STORAGE_CONNECTION_STRING=
 ```
 Protect file permissions:
 ```bash
@@ -109,16 +116,16 @@ If you have an existing `database.sqlite3` file:
 scp database.sqlite3 azureuser@<YOUR_VM_IP>:/var/lib/payment_tracker/data/database.sqlite3
 ```
 
-### Method C (Restore from Azure Blob Storage Backup — DB + Proof Screenshots)
-If recovering onto a fresh VM from your private Azure Blob Storage containers:
-1. Ensure `.env` has `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_BACKUP_CONTAINER=payment-backups`, and `AZURE_PROOF_CONTAINER=payment-proofs`.
+### Method C (Restore from Google Drive Backup — DB + Proof Screenshots)
+If recovering onto a fresh VM from your private `PaymentTrackerBackup` folder on Google Drive:
+1. Ensure `.env` has `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, and `GDRIVE_REFRESH_TOKEN` (`chmod 600 .env`).
 2. Activate the virtual environment and run:
    ```bash
    source venv/bin/activate
-   python restore.py --list
-   python restore.py
+   python restore.py --drive --list
+   python restore.py --drive
    ```
-   This downloads and integrity-checks the latest `payment-YYYY-MM-DD-HHMM.db` backup into `DATABASE_PATH` and restores all proof screenshots into `PROOF_DIR` (default `DATA_DIR/proofs`).
+   This downloads and integrity-checks the latest `payment-YYYY-MM-DD-HHMM.db` backup into `DATABASE_PATH` and restores all workspace proof screenshots into `PROOF_DIR` (default `DATA_DIR/proofs`). Pass `--force` if overwriting a non-empty database.
 
 ---
 

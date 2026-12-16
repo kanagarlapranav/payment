@@ -411,10 +411,14 @@ async def tombstone_purge_job(context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"Tombstone purge job notice: {e}")
 
 
-def parse_azure_backup_time() -> time:
-    """Parses AZURE_BACKUP_TIME string (e.g. '02:00') into a timezone-aware datetime.time."""
+def parse_daily_backup_time() -> time:
+    """Parses GDRIVE_BACKUP_TIME / AZURE_BACKUP_TIME (e.g. '02:00') into an IST datetime.time."""
     try:
-        raw = str(getattr(config, "AZURE_BACKUP_TIME", "02:00") or "02:00").strip()
+        raw = str(
+            getattr(config, "GDRIVE_BACKUP_TIME", None)
+            or getattr(config, "AZURE_BACKUP_TIME", "02:00")
+            or "02:00"
+        ).strip()
         parts = raw.split(":")
         hour = int(parts[0])
         minute = int(parts[1]) if len(parts) > 1 else 0
@@ -422,21 +426,63 @@ def parse_azure_backup_time() -> time:
             raise ValueError("Hour or minute out of range")
         return time(hour=hour, minute=minute, tzinfo=IST_TZ)
     except Exception as e:
-        logger.warning(f"Invalid AZURE_BACKUP_TIME ({e}), defaulting to 02:00 IST.")
+        logger.warning(f"Invalid backup time ({e}), defaulting to 02:00 IST.")
         return time(hour=2, minute=0, tzinfo=IST_TZ)
 
 
+parse_azure_backup_time = parse_daily_backup_time
+
+
+async def daily_cloud_backup_job(context: ContextTypes.DEFAULT_TYPE):
+    """
+    PTB JobQueue handler for the daily 02:00 IST SQLite + proof backup.
+    Primary backend: Google Drive (`PaymentTrackerBackup`).
+    Optional secondary: Azure Blob Storage (gracefully disabled unless connection string is set).
+    """
+    try:
+        from services.gdrive_service import backup_database_to_drive, is_gdrive_available
+
+        if is_gdrive_available():
+            gd_res = await asyncio.to_thread(backup_database_to_drive)
+            if gd_res.get("success"):
+                logger.info(
+                    f"Daily Google Drive backup completed: {gd_res.get('file_name')} "
+                    f"(pruned={len(gd_res.get('deleted_old_backups', []))}, proofs_synced={gd_res.get('proofs_synced', 0)})"
+                )
+            else:
+                logger.warning(f"Daily Google Drive backup reported error: {gd_res.get('error')}")
+        else:
+            logger.warning("Daily Google Drive backup skipped: Google Drive credentials are not configured.")
+    except Exception as e:
+        logger.error(f"Daily Google Drive backup job failed unexpectedly: {e}", exc_info=True)
+
+    # Optional Azure Blob Storage (disabled cleanly unless AZURE_STORAGE_CONNECTION_STRING is set)
+    try:
+        from services.azure_backup_service import backup_database_to_azure, is_azure_configured
+
+        if is_azure_configured():
+            az_res = await asyncio.to_thread(backup_database_to_azure)
+            if az_res.get("success"):
+                logger.info(
+                    f"Daily Azure backup completed: {az_res.get('blob_name')} "
+                    f"(pruned={len(az_res.get('deleted_old_backups', []))}, proofs_synced={az_res.get('proofs_synced', 0)})"
+                )
+            else:
+                logger.warning(f"Daily Azure backup reported error: {az_res.get('error')}")
+        else:
+            logger.debug("Daily Azure Blob backup disabled: AZURE_STORAGE_CONNECTION_STRING is not configured.")
+    except Exception as e:
+        logger.error(f"Daily Azure backup job failed unexpectedly: {e}", exc_info=True)
+
+
 async def azure_daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
-    """
-    PTB JobQueue handler for the daily SQLite + proof backup to Azure Blob Storage.
-    Runs non-blocking in a worker thread; failures are logged clearly and never crash the bot.
-    """
+    """Backward-compatible wrapper for optional Azure-only daily backup trigger."""
     try:
         from services.azure_backup_service import backup_database_to_azure
 
         res = await asyncio.to_thread(backup_database_to_azure)
         if res.get("disabled"):
-            logger.debug("Daily Azure backup skipped: Azure Storage not configured.")
+            logger.warning("Daily Azure backup skipped: AZURE_STORAGE_CONNECTION_STRING not configured.")
         elif res.get("success"):
             logger.info(
                 f"Daily Azure backup completed: {res.get('blob_name')} "
@@ -454,12 +500,12 @@ def register_scheduler_jobs(application):
         logger.warning("Application has no JobQueue initialized. Scheduled jobs cannot be registered.")
         return
 
-    azure_backup_time = parse_azure_backup_time()
-    logger.info(f"Registering daily Azure Blob backup job at {azure_backup_time.strftime('%H:%M')} IST...")
+    daily_backup_time = parse_daily_backup_time()
+    logger.info(f"Registering daily cloud backup job (Google Drive primary) at {daily_backup_time.strftime('%H:%M')} IST...")
     application.job_queue.run_daily(
-        azure_daily_backup_job,
-        time=azure_backup_time,
-        name="azure_daily_backup_job"
+        daily_cloud_backup_job,
+        time=daily_backup_time,
+        name="daily_cloud_backup_job"
     )
 
     digest_time = parse_digest_time()

@@ -137,11 +137,13 @@ def finalize_proof_for_transaction(
     file_id: str = "",
     ext: str = ".jpg",
     blob_service_client: Any = None,
+    drive_service: Any = None,
 ) -> dict[str, Any]:
     """
     Saves/attaches a screenshot proof to an existing transaction in `workspace_id`,
-    replaces any previous proof safely, and performs best-effort upload to Azure Blob Storage.
-    Never fails the transaction if Azure upload fails or is unconfigured.
+    replaces any previous local proof link safely, and performs best-effort upload to
+    Google Drive (`PaymentTrackerBackup/proofs/<ws_slug>/`) and optional Azure Blob Storage.
+    Never fails the transaction if cloud upload fails or is unconfigured.
     """
     tx = get_transaction_by_id(int(tx_id), workspace_id=workspace_id)
     if not tx:
@@ -193,11 +195,31 @@ def finalize_proof_for_transaction(
     if not ok:
         return {"success": False, "error": "Failed to update transaction proof record."}
 
+    gdrive_uploaded = False
     azure_uploaded = False
-    azure_disabled = False
+    azure_disabled = True
     uploaded_blob_name = ""
 
     if local_path_str and target_blob_name:
+        ws_slug = safe_workspace_slug(workspace_id)
+        remote_fname = Path(local_path_str).name
+
+        # 1. Primary cloud backup: Google Drive (never deletes historical Drive proof evidence)
+        from services.gdrive_service import is_gdrive_available, upload_proof_to_drive
+
+        if drive_service is not None or is_gdrive_available():
+            gd_res = upload_proof_to_drive(
+                local_path=local_path_str,
+                ws_slug=ws_slug,
+                filename=remote_fname,
+                drive_service=drive_service,
+            )
+            gdrive_uploaded = bool(gd_res.get("success"))
+            if gdrive_uploaded:
+                uploaded_blob_name = target_blob_name
+                update_transaction_proof_blob(int(tx_id), workspace_id, target_blob_name)
+
+        # 2. Optional secondary Azure Blob Storage (short-circuits cleanly when unconfigured)
         from services.azure_backup_service import delete_proof_from_azure, upload_proof_to_azure
 
         upload_res = upload_proof_to_azure(
@@ -218,18 +240,25 @@ def finalize_proof_for_transaction(
         "local_path": local_path_str,
         "file_id": effective_file_id,
         "blob_name": uploaded_blob_name,
+        "gdrive_uploaded": gdrive_uploaded,
         "azure_uploaded": azure_uploaded,
         "azure_disabled": azure_disabled,
+        "cloud_uploaded": bool(gdrive_uploaded or azure_uploaded),
         "replaced": bool(old_proof_path or old_blob_name),
         "error": "",
     }
 
 
-def resolve_local_proof_path(tx: dict, fetch_from_azure: bool = True, blob_service_client: Any = None) -> Optional[Path]:
+def resolve_local_proof_path(
+    tx: dict,
+    fetch_from_azure: bool = True,
+    blob_service_client: Any = None,
+    drive_service: Any = None,
+) -> Optional[Path]:
     """
     Resolves the local filesystem path for a transaction's proof screenshot.
-    Guards against path traversal, handles migrated paths across VMs via PROOF_DIR fallback,
-    and optionally downloads from Azure Blob Storage if missing locally.
+    Always checks local PROOF_DIR first; guards against path traversal, handles migrated VM paths,
+    and optionally downloads missing proof files from Google Drive or Azure Blob Storage.
     """
     if not tx:
         return None
@@ -268,12 +297,26 @@ def resolve_local_proof_path(tx: dict, fetch_from_azure: bool = True, blob_servi
         except Exception:
             continue
 
-    # On-demand restore from Azure Blob if local file is missing
-    if fetch_from_azure and blob_name:
-        clean_blob = str(blob_name).lstrip("/\\")
-        if ".." not in Path(clean_blob).parts:
-            dest = (proof_root / clean_blob).resolve()
-            if proof_root in dest.parents:
+    # On-demand restore from Google Drive (primary) or Azure Blob (optional) if local file is missing
+    cloud_rel_path = ""
+    if blob_name:
+        cloud_rel_path = str(blob_name).lstrip("/\\")
+    elif raw_path and ws_slug:
+        cloud_rel_path = f"{ws_slug}/{Path(raw_path).name}"
+
+    if fetch_from_azure and cloud_rel_path and ".." not in Path(cloud_rel_path).parts:
+        dest = (proof_root / cloud_rel_path).resolve()
+        if proof_root in dest.parents:
+            from services.gdrive_service import download_proof_from_drive, is_gdrive_available
+
+            if drive_service is not None or is_gdrive_available():
+                rel_parts = Path(cloud_rel_path).parts
+                dl_slug = rel_parts[0] if len(rel_parts) >= 2 else (ws_slug or "default")
+                dl_name = rel_parts[-1]
+                if download_proof_from_drive(ws_slug=dl_slug, filename=dl_name, dest_path=dest, drive_service=drive_service):
+                    return dest
+
+            if blob_name:
                 from services.azure_backup_service import download_proof_from_azure
 
                 if download_proof_from_azure(blob_name=blob_name, dest_path=dest, blob_service_client=blob_service_client):
@@ -309,10 +352,11 @@ async def send_transaction_proof(
     reply_markup: Any = None,
     parse_mode: str = "HTML",
     blob_service_client: Any = None,
+    drive_service: Any = None,
 ) -> bool:
     """
     Sends the proof screenshot image for `tx` to `chat_id`.
-    Prefers verified local file (with Azure Blob fallback download), then falls back to Telegram `proof_file_id`.
+    Prefers verified local file (with Google Drive / Azure fallback download), then Telegram `proof_file_id`.
     """
     if not bot or not chat_id or not tx or not has_transaction_proof(tx):
         return False
@@ -321,7 +365,12 @@ async def send_transaction_proof(
     if len(final_caption) > 1024:
         final_caption = final_caption[:1020] + "..."
 
-    local_path = resolve_local_proof_path(tx, fetch_from_azure=True, blob_service_client=blob_service_client)
+    local_path = resolve_local_proof_path(
+        tx,
+        fetch_from_azure=True,
+        blob_service_client=blob_service_client,
+        drive_service=drive_service,
+    )
     if local_path and local_path.exists():
         try:
             with open(local_path, "rb") as photo_file:

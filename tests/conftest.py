@@ -34,6 +34,11 @@ os.environ["TELEGRAM_USER_ID"] = "123456789"
 os.environ["TELEGRAM_GROUP_ID"] = "-100123456789"
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["GDRIVE_BACKUP_ENABLED"] = "false"
+os.environ["GDRIVE_FOLDER_ID"] = ""
+os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"] = ""
+os.environ["GDRIVE_CLIENT_ID"] = ""
+os.environ["GDRIVE_CLIENT_SECRET"] = ""
+os.environ["GDRIVE_REFRESH_TOKEN"] = ""
 os.environ["AZURE_STORAGE_CONNECTION_STRING"] = ""
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -49,6 +54,11 @@ config.BACKUP_JSON_PATH = _TEST_BACKUP_PATH
 config.IMAGE_DIR = _TEST_DATA_DIR / "images"
 config.PROOF_DIR = _TEST_DATA_DIR / "proofs"
 config.LOG_DIR = _TEST_LOG_DIR
+config.GDRIVE_FOLDER_ID = ""
+config.GDRIVE_SERVICE_ACCOUNT_JSON = ""
+config.GDRIVE_CLIENT_ID = ""
+config.GDRIVE_CLIENT_SECRET = ""
+config.GDRIVE_REFRESH_TOKEN = ""
 config.AZURE_STORAGE_CONNECTION_STRING = ""
 
 import database.db

@@ -204,6 +204,7 @@ def render_backup_status_text() -> str:
     """Renders the cloud & local backup status overview."""
     from database.db import get_db_connection
     from services.azure_backup_service import is_azure_configured
+    from services.gdrive_service import is_gdrive_available
     with get_db_connection() as conn:
         cur = conn.cursor()
         cur.execute("SELECT key, value FROM settings WHERE key IN ('backup_revision', 'last_local_backup_at', 'last_telegram_backup_at', 'last_gdrive_backup_at', 'last_azure_backup_at', 'is_dirty', 'current_balance')")
@@ -212,8 +213,8 @@ def render_backup_status_text() -> str:
     rev = s.get('backup_revision', '1')
     local_at = s.get('last_local_backup_at') or 'Never'
     tg_at = s.get('last_telegram_backup_at') or 'Never'
-    drive_at = s.get('last_gdrive_backup_at') or 'Never (Optional)'
-    azure_at = s.get('last_azure_backup_at') or ('Never (Scheduled Daily)' if is_azure_configured() else 'Not configured')
+    drive_at = s.get('last_gdrive_backup_at') or ('Never (Scheduled Daily 02:00 IST)' if is_gdrive_available() else 'Not configured')
+    azure_at = s.get('last_azure_backup_at') or ('Never (Optional)' if is_azure_configured() else 'Disabled (Optional)')
     is_dirty = s.get('is_dirty', '0') == '1'
     dirty_badge = "⚠️ Unsaved changes pending backup" if is_dirty else "✅ Up-to-date (Clean)"
 
@@ -224,11 +225,11 @@ def render_backup_status_text() -> str:
         f"• <b>Database Revision:</b> <code>Rev {rev}</code>\n"
         f"• <b>Status:</b> {dirty_badge}\n\n"
         f"💾 <b>Last Local Backup:</b>\n   <code>{local_at}</code>\n"
-        f"✈️ <b>Last Telegram Backup:</b>\n   <code>{tg_at}</code>\n"
-        f"🟦 <b>Last Azure Blob Backup:</b>\n   <code>{azure_at}</code>\n"
         f"📁 <b>Last Google Drive Backup:</b>\n   <code>{drive_at}</code>\n"
+        f"✈️ <b>Last Telegram Backup:</b>\n   <code>{tg_at}</code>\n"
+        f"🟦 <b>Last Azure Blob Backup (Optional):</b>\n   <code>{azure_at}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "<i>Automatic backups run on every transaction, daily to Azure Blob Storage, and before server shutdown.</i>"
+        "<i>Automatic backups run on every transaction, daily at 02:00 IST to Google Drive, and before shutdown.</i>"
     )
     return text
 

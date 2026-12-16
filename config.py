@@ -285,29 +285,46 @@ RENDER_EXTERNAL_URL = os.getenv('RENDER_EXTERNAL_URL', '').rstrip('/')
 GEMINI_API_KEY = os.getenv('GOOGLE_API_KEY') or os.getenv('GEMINI_API_KEY')
 GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.6-flash')
 
-# Google Drive Cloud Storage Configuration
-GDRIVE_FOLDER_ID = os.getenv('GDRIVE_FOLDER_ID')
-GDRIVE_SERVICE_ACCOUNT_JSON = os.getenv('GDRIVE_SERVICE_ACCOUNT_JSON') # File path or JSON string
-GDRIVE_REFRESH_TOKEN = os.getenv('GDRIVE_REFRESH_TOKEN')
-GDRIVE_CLIENT_ID = os.getenv('GDRIVE_CLIENT_ID')
-GDRIVE_CLIENT_SECRET = os.getenv('GDRIVE_CLIENT_SECRET')
+# Google Drive Cloud Storage Configuration (Primary Daily DB & Proof Backup)
+GDRIVE_FOLDER_ID = (os.getenv('GDRIVE_FOLDER_ID') or '').strip()
+GDRIVE_SERVICE_ACCOUNT_JSON = (os.getenv('GDRIVE_SERVICE_ACCOUNT_JSON') or '').strip() # File path or JSON string
+GDRIVE_REFRESH_TOKEN = (os.getenv('GDRIVE_REFRESH_TOKEN') or '').strip()
+GDRIVE_CLIENT_ID = (os.getenv('GDRIVE_CLIENT_ID') or '').strip()
+GDRIVE_CLIENT_SECRET = (os.getenv('GDRIVE_CLIENT_SECRET') or '').strip()
+GDRIVE_BACKUP_ROOT_FOLDER = (os.getenv('GDRIVE_BACKUP_ROOT_FOLDER') or 'PaymentTrackerBackup').strip() or 'PaymentTrackerBackup'
+GDRIVE_BACKUP_SUBFOLDER = (os.getenv('GDRIVE_BACKUP_SUBFOLDER') or 'database').strip() or 'database'
+GDRIVE_PROOF_SUBFOLDER = (os.getenv('GDRIVE_PROOF_SUBFOLDER') or 'proofs').strip() or 'proofs'
+GDRIVE_BACKUP_TIME = (
+    os.getenv('GDRIVE_BACKUP_TIME')
+    or os.getenv('DAILY_BACKUP_TIME')
+    or os.getenv('AZURE_BACKUP_TIME')
+    or '02:00'
+).strip() or '02:00'
+GDRIVE_BACKUP_RETENTION_COUNT = _get_int_env(
+    'GDRIVE_BACKUP_RETENTION_COUNT',
+    _get_int_env('BACKUP_RETENTION_COUNT', 14),
+)
 
-# Azure Blob Storage Configuration (Daily DB Backup & Screenshot Proof Backup)
+# Azure Blob Storage Configuration (Optional Secondary Backup)
 AZURE_STORAGE_CONNECTION_STRING = os.getenv('AZURE_STORAGE_CONNECTION_STRING', '').strip()
 AZURE_BACKUP_CONTAINER = os.getenv('AZURE_BACKUP_CONTAINER', 'payment-backups').strip() or 'payment-backups'
 AZURE_PROOF_CONTAINER = os.getenv('AZURE_PROOF_CONTAINER', 'payment-proofs').strip() or 'payment-proofs'
-AZURE_BACKUP_TIME = os.getenv('AZURE_BACKUP_TIME', '02:00').strip() or '02:00'
+AZURE_BACKUP_TIME = os.getenv('AZURE_BACKUP_TIME', GDRIVE_BACKUP_TIME).strip() or '02:00'
 AZURE_BACKUP_RETENTION_COUNT = _get_int_env('AZURE_BACKUP_RETENTION_COUNT', 14)
 
 import re
 
 class SensitiveDataFilter(logging.Filter):
     """
-    Masks sensitive credentials (Telegram bot tokens, Google AIza keys, Azure keys)
+    Masks sensitive credentials (Telegram bot tokens, Google AIza/OAuth/private keys, Azure keys)
     in log messages and formatting arguments across all handlers and loggers.
     """
     _TELEGRAM_TOKEN_RE = re.compile(r'\b\d{8,11}:AA[A-Za-z0-9_-]{33}\b')
     _AIZA_KEY_RE = re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b')
+    _GDRIVE_SECRET_RE = re.compile(r'\bGOCSPX-[A-Za-z0-9_-]{15,}\b')
+    _GDRIVE_REFRESH_RE = re.compile(r'\b1//[A-Za-z0-9_-]{20,}\b')
+    _GDRIVE_ACCESS_RE = re.compile(r'\bya29\.[A-Za-z0-9_.-]{20,}\b')
+    _JSON_PRIVATE_KEY_RE = re.compile(r'("private_key"\s*:\s*")[^"]+(")', re.IGNORECASE)
     _AZURE_KEY_RE = re.compile(r'(AccountKey=)[^;\s"\']+', re.IGNORECASE)
     _AZURE_SAS_RE = re.compile(r'(SharedAccessSignature=)[^;\s"\']+', re.IGNORECASE)
 
@@ -338,6 +355,10 @@ class SensitiveDataFilter(logging.Filter):
             return text
         text = cls._TELEGRAM_TOKEN_RE.sub('[REDACTED_TELEGRAM_TOKEN]', text)
         text = cls._AIZA_KEY_RE.sub('[REDACTED_API_KEY]', text)
+        text = cls._GDRIVE_SECRET_RE.sub('[REDACTED_GDRIVE_SECRET]', text)
+        text = cls._GDRIVE_REFRESH_RE.sub('[REDACTED_GDRIVE_REFRESH_TOKEN]', text)
+        text = cls._GDRIVE_ACCESS_RE.sub('[REDACTED_GDRIVE_ACCESS_TOKEN]', text)
+        text = cls._JSON_PRIVATE_KEY_RE.sub(r'\1[REDACTED_PRIVATE_KEY]\2', text)
         text = cls._AZURE_KEY_RE.sub(r'\1[REDACTED_AZURE_KEY]', text)
         text = cls._AZURE_SAS_RE.sub(r'\1[REDACTED_AZURE_SAS]', text)
         return text

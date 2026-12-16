@@ -16,16 +16,17 @@ A 24/7 autonomous financial companion and personal ledger bot built on Telegram.
   - Full tenant isolation across personal chats and group chats, preventing cross-tenant leakage.
   - Granular role hierarchy: **Owner** (all permissions & global recovery), **Admin** (workspace settings, invites, role delegation), **Member** (log transactions, edits, cafeteria items), and **Viewer** (read-only views & dashboard metrics).
   - Cryptographically secure invite tokens with usage limits and expiration timestamps.
-- **Cloud Backup & Disaster Recovery (Backup Format v2 & Azure Blob Storage)**:
+- **Cloud Backup & Disaster Recovery (Backup Format v2 & Google Drive)**:
   - Atomic JSON backups with SHA-256 manifest checksums, database schema versioning, and monotonic cloud revision tracking.
-  - Automatic daily hot SQLite snapshots (`payment-YYYY-MM-DD-HHMM.db`) to a private Azure Blob Storage container (`payment-backups`) using SQLite's Online Backup API with automatic 14-backup retention.
-  - Persistent screenshot proof storage in `data/proofs/` (with Telegram `file_id` + Azure Blob backup to `payment-proofs`), supporting both screenshot-first and payment-first attachment flows.
+  - Automatic daily hot SQLite snapshots (`payment-YYYY-MM-DD-HHMM.db`) to a private Google Drive folder (`PaymentTrackerBackup/database`) using SQLite's Online Backup API with automatic 14-backup database retention.
+  - Persistent screenshot proof storage locally in `data/proofs/` (serving **🖼️ View Proof** directly from local VM disk) and incremental backup to `PaymentTrackerBackup/proofs/<workspace_slug>/` (never auto-deleted), supporting both screenshot-first and payment-first attachment flows.
+  - Optional Azure Blob Storage support remains disabled cleanly unless `AZURE_STORAGE_CONNECTION_STRING` is explicitly set.
   - Per-tenant scoped backups for group chats and global disaster-recovery backups for bot owner.
   - Automatic restore on fresh/wiped instances: restores only when the database is completely empty and uninitialized. If restore fails on an empty database, sets `backup_blocked=true` to prevent wiping cloud state until valid data is entered.
 - **JobQueue Scheduler**:
   - Uses `python-telegram-bot` `JobQueue` with `ZoneInfo("Asia/Kolkata")`.
   - Daily Financial Digest sent automatically at `DAILY_DIGEST_TIME` (default: `22:00` IST) with 3-attempt exponential retry and idempotent sent tracking.
-  - Daily Azure Blob Storage backup at `AZURE_BACKUP_TIME` (default: `02:00` IST) retaining the latest 14 database snapshots and syncing any unuploaded proof screenshots.
+  - Daily Google Drive backup at `GDRIVE_BACKUP_TIME` (default: `02:00` IST) retaining the latest 14 database snapshots and syncing any unuploaded proof screenshots cleanly.
   - Periodic dirty backup retry job (every 60s) and tombstone purge maintenance job (every 24h).
 - **Security & Authorization**:
   - Protected web dashboard utilizing 60-second single-use one-time login codes exchanged via `/auth?code=...` for `HttpOnly`, `SameSite=Strict`, `Secure` 30-minute session cookies with live membership revalidation.
@@ -71,12 +72,16 @@ DAILY_DIGEST_TIME=22:00
 PORT=10000
 RENDER_EXTERNAL_URL=https://your-service-name.onrender.com
 
-# Optional: Azure Blob Storage Daily Backups & Proof Screenshots
-AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=your_storage_account_name;AccountKey=YOUR_AZURE_STORAGE_ACCOUNT_KEY_PLACEHOLDER;EndpointSuffix=core.windows.net
-AZURE_BACKUP_CONTAINER=payment-backups
-AZURE_PROOF_CONTAINER=payment-proofs
-AZURE_BACKUP_TIME=02:00
-AZURE_BACKUP_RETENTION_COUNT=14
+# Primary: Google Drive Daily Backups & Proof Screenshots (02:00 IST)
+GDRIVE_FOLDER_ID=
+GDRIVE_BACKUP_ROOT_FOLDER=PaymentTrackerBackup
+GDRIVE_BACKUP_SUBFOLDER=database
+GDRIVE_PROOF_SUBFOLDER=proofs
+GDRIVE_BACKUP_TIME=02:00
+GDRIVE_BACKUP_RETENTION_COUNT=14
+GDRIVE_CLIENT_ID=fake-client-id.apps.googleusercontent.com
+GDRIVE_CLIENT_SECRET=GOCSPX-fakeClientSecretPlaceholder
+GDRIVE_REFRESH_TOKEN=1//fakeRefreshTokenPlaceholder12345
 ```
 
 ### 4. Running the Bot
@@ -136,26 +141,32 @@ If Render restarts or wipes its ephemeral storage disk:
 
 ---
 
-## 🟦 Azure Blob Storage Backup & Restore
+## 📁 Google Drive Backup & Restore
 
-### Manual Backup & Proof Sync
-Run one hot SQLite backup and proof sync immediately without stopping the bot:
+### 1. One-Time OAuth Setup (Recommended for Personal Google Drive)
+1. In Google Cloud Console, enable the **Google Drive API**.
+2. Configure **OAuth consent screen** -> User Type **External** -> Add your Gmail under **Test users** (or publish app so refresh tokens never expire every 7 days).
+3. Create **Credentials -> Create Credentials -> OAuth client ID -> Desktop app** to get `GDRIVE_CLIENT_ID` and `GDRIVE_CLIENT_SECRET`.
+4. Run `python scripts/gdrive_auth.py` on your local computer, sign in once, and copy `GDRIVE_REFRESH_TOKEN` into `.env` on the VM (`chmod 600 .env`).
+
+### 2. Manual Backup & Proof Sync
+Run one hot SQLite backup (`payment-YYYY-MM-DD-HHMM.db`) and proof sync immediately without stopping the bot:
 ```bash
-python backup.py
+python backup.py --drive
 ```
 
-### Restoring on a New VM
-1. Clone the repository, set up `venv`, install `requirements.txt`, and create `.env` with `AZURE_STORAGE_CONNECTION_STRING` (and `AZURE_BACKUP_CONTAINER` / `AZURE_PROOF_CONTAINER`).
+### 3. Restoring on a New VM
+1. Clone the repository, set up `venv`, install `requirements.txt`, and create `.env` with `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, and `GDRIVE_REFRESH_TOKEN`.
 2. List available database backups:
    ```bash
-   python restore.py --list
+   python restore.py --drive --list
    ```
-3. Download the latest verified SQLite database and all proof screenshots:
+3. Download the latest verified SQLite database and all proof screenshots (pass `--force` if replacing an existing non-empty database):
    ```bash
-   python restore.py
+   python restore.py --drive
    ```
-   *(Pass `--blob payment-YYYY-MM-DD-HHMM.db` to pick a specific backup, or `--force` if replacing an existing non-empty database.)*
-4. Start the bot (`python app.py` or `sudo systemctl start payment-tracker`).
+   *(Pass `--blob payment-YYYY-MM-DD-HHMM.db` to restore a specific snapshot.)*
+4. Start or restart the bot (`python app.py` or `sudo systemctl restart payment-tracker`).
 
 ---
 

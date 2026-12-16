@@ -513,7 +513,15 @@ async def _attach_image_to_existing_transaction(
 
     person = html.escape(str(tx.get("person_name") or "Unknown"))
     amt_s = html.escape(format_currency(tx.get("amount", 0)))
-    cloud_note = "☁️ <i>Backed up to Azure Blob Storage.</i>" if res.get("azure_uploaded") else "💾 <i>Saved locally (Azure backup disabled or offline).</i>"
+    cloud_note = (
+        "☁️ <i>Backed up to Google Drive.</i>"
+        if res.get("gdrive_uploaded")
+        else (
+            "☁️ <i>Backed up to Azure Blob Storage.</i>"
+            if res.get("azure_uploaded")
+            else "💾 <i>Saved locally (cloud backup disabled or offline).</i>"
+        )
+    )
     kb = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🖼️ View Proof", callback_data=f"tx_proof:{tx_id}"),
@@ -1760,14 +1768,19 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
     elif action == "backup_now":
         await query.edit_message_text("⏳ <i>Exporting database and uploading cloud backup...</i>", parse_mode='HTML')
         from services.backup_service import export_database_to_json, backup_to_telegram
+        from services.gdrive_service import backup_database_to_drive
         from services.azure_backup_service import is_azure_configured, backup_database_to_azure
         export_database_to_json()
         success = await backup_to_telegram(context.bot, force=True)
+        gdrive_ok = False
+        if is_gdrive_available():
+            gd_res = await asyncio.to_thread(backup_database_to_drive)
+            gdrive_ok = bool(gd_res.get("success"))
         azure_ok = False
         if is_azure_configured():
             az_res = await asyncio.to_thread(backup_database_to_azure)
             azure_ok = bool(az_res.get("success"))
-        if success or azure_ok:
+        if success or gdrive_ok or azure_ok:
             text = "✅ <b>Cloud Backup Completed Successfully!</b>\n\n" + render_backup_status_text()
             await query.edit_message_text(text, reply_markup=get_backup_status_keyboard(), parse_mode='HTML')
         else:
@@ -1941,7 +1954,12 @@ async def _dispatch_callback_query(update: Update, context: ContextTypes.DEFAULT
                 )
                 if proof_res.get("success"):
                     has_proof_saved = True
-                    proof_note = "\n📸 <i>Proof screenshot saved &amp; backed up to Azure.</i>" if proof_res.get("azure_uploaded") else "\n📸 <i>Proof screenshot saved locally.</i>"
+                    if proof_res.get("gdrive_uploaded"):
+                        proof_note = "\n📸 <i>Proof screenshot saved &amp; backed up to Google Drive.</i>"
+                    elif proof_res.get("azure_uploaded"):
+                        proof_note = "\n📸 <i>Proof screenshot saved &amp; backed up to Azure.</i>"
+                    else:
+                        proof_note = "\n📸 <i>Proof screenshot saved locally.</i>"
 
             # Record undo action so /undo and instant undo button work
             chat_id = None

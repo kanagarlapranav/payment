@@ -237,12 +237,12 @@ async def nav_restore_info(query, context, parts, ws_id, ws_ctx, update=None):
     text = (
         "📥 <b>Database Restore & Recovery</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "To restore from a backup file:\n\n"
-        "1. Send or forward your <code>payment_tracker_backup.json</code> file directly to this chat.\n"
-        "2. The bot will automatically validate the SHA-256 checksum and preview incoming changes.\n"
-        "3. Confirm the import to restore the ledger.\n\n"
-        "Or use command:\n"
-        "<code>/restore</code> (downloads latest cloud backup)\n"
+        "To restore from a backup:\n\n"
+        "<b>Option A — Telegram JSON Restore:</b>\n"
+        "1. Send or forward your <code>payment_tracker_backup.json</code> file directly to this chat, or run <code>/restore</code>.\n\n"
+        "<b>Option B — Google Drive SQLite + Proofs (VM CLI):</b>\n"
+        "1. Run <code>python restore.py --drive --list</code>\n"
+        "2. Run <code>python restore.py --drive --force</code>\n"
         "━━━━━━━━━━━━━━━━━━━━"
     )
     await query.edit_message_text(text, reply_markup=get_back_to_menu_keyboard(), parse_mode='HTML')
@@ -276,8 +276,8 @@ async def nav_settings(query, context, parts, ws_id, ws_ctx, update=None):
         "• <b>Currency:</b> INR (₹, Indian number formatting)\n"
         "• <b>Timezone:</b> Asia/Kolkata (IST)\n"
         "• <b>Daily Closing Digest:</b> 10:00 PM IST\n"
-        "• <b>Cloud Backup:</b> Telegram, Azure Blob & Drive\n"
-        "• <b>Proof Storage:</b> Saved locally & backed up to Azure\n"
+        "• <b>Cloud Backup:</b> Google Drive (02:00 IST) &amp; Telegram\n"
+        "• <b>Proof Storage:</b> Saved locally &amp; backed up to Google Drive\n"
         "━━━━━━━━━━━━━━━━━━━━"
     )
     await query.edit_message_text(text, reply_markup=get_more_menu_keyboard(), parse_mode='HTML')

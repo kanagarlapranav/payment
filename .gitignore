@@ -8,6 +8,12 @@ env/
 .env.*
 .env.local
 credentials.json
+client_secret*.json
+*service-account*.json
+*service_account*.json
+gdrive_token.json
+token.json
+secrets/
 
 # Database & Sensitive Financial Data
 data/*.db
